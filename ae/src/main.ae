@@ -18,11 +18,12 @@ import ui
 import ui (window, zstack, zstack_place, vstack, hstack, text, spacer, gpuview_create, gpuview_widget,
     gpuview_available, gpuview_on_realize, gpuview_on_render, gpuview_on_resize, gpuview_request_render,
     canvas_create, canvas_widget, canvas_on_key, canvas_on_key_release, canvas_on_move, canvas_on_click,
-    canvas_on_release, canvas_on_right_click, canvas_on_scroll, canvas_on_resize, canvas_clear,
+    canvas_on_release, canvas_on_right_press, canvas_on_right_release, canvas_on_pointer_delta,
+    canvas_capture_pointer, canvas_on_scroll, canvas_on_resize, canvas_clear,
     canvas_fill_rect, canvas_redraw, fill_width, fill_height, on_frame, enable_test_server,
     ui_state_s, ui_set_s, bind_text, set_hidden, set_width, set_height, style_text_color,
     style_font_size, style_bg_color, text_anchor, on_click, app_quit, font_bold, text_color, font_size,
-    bg_color, margin, width, a11y_label)
+    bg_color, margin, width, weight, a11y_label)
 import std.os
 import std.os (os_getenv)
 import std.math
@@ -97,9 +98,8 @@ struct App {
     pressed: string[]
     mouse_x: float
     mouse_y: float
-    last_mx: float
-    last_my: float
-    have_mouse: bool
+    captured: bool
+    driven: bool
     wheel: int
     // The picture and the sound.
     gpu: int
@@ -545,15 +545,15 @@ key_down(a: *App, k: string) {
     if k == "c" || k == "C" { a.crouch = true }
     if k == "Left" { a.turn_left = true }
     if k == "Right" { a.turn_right = true }
-    // Shift folds into the letter: a shifted W is a sprint.
-    a.sprint = k == "W"
+    // Shift and Ctrl held on their own: sprint and crouch, as the original.
+    if k == "Shift_L" || k == "Shift_R" { a.sprint = true }
+    if k == "Control_L" || k == "Control_R" { a.crouch = true }
 }
 
 key_up(a: *App, k: string) {
-    if k == "w" || k == "W" {
-        a.forward = false
-        a.sprint = false
-    }
+    if k == "w" || k == "W" { a.forward = false }
+    if k == "Shift_L" || k == "Shift_R" { a.sprint = false }
+    if k == "Control_L" || k == "Control_R" { a.crouch = false }
     if k == "s" || k == "S" { a.back = false }
     if k == "a" || k == "A" { a.left = false }
     if k == "d" || k == "D" { a.right = false }
@@ -1297,6 +1297,7 @@ main() {
     a.frame_dt = 1.0 / 60.0
     argc = os.args_count()
     i = 1
+    a.driven = os_getenv("AETHER_UI_TEST_PORT") != null
     while i < argc {
         arg = os.args_get(i)
         if arg == "--version" {
@@ -1348,6 +1349,7 @@ main() {
 
     window("Low Water", WIDTH, HEIGHT) {
         a.stage = zstack() {
+            weight(1)
             a.gpu = gpuview_create(WIDTH, HEIGHT)
             fill_width(gpuview_widget(a.gpu))
             fill_height(gpuview_widget(a.gpu))
@@ -1375,21 +1377,17 @@ main() {
             fill_height(canvas_widget(a.canvas))
             canvas_on_key(a.canvas) callback |k: string, _m: int| { key_down(a, k) }
             canvas_on_key_release(a.canvas) callback |k: string| { key_up(a, k) }
-            canvas_on_move(a.canvas) callback |x: float, y: float| {
-                if a.have_mouse {
-                    a.mouse_x = a.mouse_x + (x - a.last_mx)
-                    a.mouse_y = a.mouse_y + (y - a.last_my)
-                }
-                a.last_mx = x
-                a.last_my = y
-                a.have_mouse = true
+            canvas_on_pointer_delta(a.canvas) callback |dx: float, dy: float| {
+                a.mouse_x = a.mouse_x + dx
+                a.mouse_y = a.mouse_y + dy
             }
             canvas_on_click(a.canvas) callback |_x: float, _y: float| {
                 a.firing = true
                 a.pressed.push("click")
             }
             canvas_on_release(a.canvas) callback |_x: float, _y: float| { a.firing = false }
-            canvas_on_right_click(a.canvas) callback |_x: float, _y: float| { a.aim = !a.aim }
+            canvas_on_right_press(a.canvas) callback |_x: float, _y: float| { a.aim = true }
+            canvas_on_right_release(a.canvas) callback |_x: float, _y: float| { a.aim = false }
             canvas_on_scroll(a.canvas) callback |_dx: float, dy: float| {
                 if dy > 0.0 { a.wheel = -1 } else if dy < 0.0 { a.wheel = 1 }
             }
@@ -1399,10 +1397,6 @@ main() {
                 layout(a)
             }
         }
-        fill_width(a.stage)
-        fill_height(a.stage)
-        // aether-ui#: a zstack does not fill its window on AppKit (GAPS.md).
-        set_height(a.stage, HEIGHT)
         layout(a)
         on_frame() callback |t: float| {
             dt = t - a.last_t
@@ -1420,6 +1414,17 @@ main() {
                 Play -> Cue.Mission
             }
             sound.set_cue(a.mixer, cue)
+            // The pointer is held while the runner plays, and let go for
+            // every menu, the pause and the outcome screens.
+            // Asked once per change: a platform may grant it later (Android),
+            // or not at all (Wayland hides the pointer only, a window behind
+            // another gets nothing), and the game plays on deltas either way.
+            // A run under the driver leaves the desktop's pointer alone.
+            want = a.screen == Screen.Play && a.game.status == Status.Playing && !a.smoke && !a.driven
+            if want != a.captured {
+                _held = canvas_capture_pointer(a.canvas, if want { 1 } else { 0 })
+                a.captured = want
+            }
             sound.set_paused(a.mixer, a.screen == Screen.Paused)
             update(a, a.frame_dt)
             listener = a.game

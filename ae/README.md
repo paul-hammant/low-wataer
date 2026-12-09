@@ -79,10 +79,10 @@ Progress is kept in `$XDG_DATA_HOME/low-water/progress.txt`.
 
 ## Decisions about the original
 
-- **Controls**: the platform reports no Shift or Ctrl on their own, so a
-  shifted W sprints and C crouches; there is no pointer capture, so mouse-look
-  is by movement over the window and the Left/Right arrows turn; aim is a
-  right-click toggle (GAPS.md).
+- **Controls**: as the original: Shift held sprints, Ctrl (or C) crouches,
+  the right button held aims, and the mouse looks with the pointer captured
+  while a mission plays (released for every menu and the pause). The
+  Left/Right arrows also turn.
 - **HUD**: words are native text widgets laid over the 3D view (the
   original drew a 5x7 bitmap font); bars, the crosshair and markers are drawn
   on the canvas.

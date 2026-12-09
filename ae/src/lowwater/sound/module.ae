@@ -1,0 +1,2010 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Sound: every effect synthesized at start-up, the ambience of each sector
+// theme, and the orchestral score's stems mixed by how intense the fight is.
+//
+// A sound is a recipe of layers, each a builder whose block configures it
+// before it renders into the sound's track ("configure, then execute"):
+//
+//     tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) drive(1.0) }
+//     noise(t, 0.0, 0.12, BP, 1250.0 * p) { res(0.35) decay(0.024) level(0.75) rev(0.45) }
+//
+// The mixer is the Lisp's: 24 voices with priorities, positional pan and
+// distance muffling against the listener, warnings ducking the music, the
+// three music layers changing only on bar lines, a pause muffle, an
+// underwater filter and a limiter. `pump` mixes blocks ahead into a
+// std.audio stream; `mix_block` is what the tests listen to.
+//
+// Ported from src/audio.lisp.
+
+import std.math
+import std.mem
+import std.fs
+import std.bytes
+import std.audio
+import lowwater.world
+import lowwater.game
+
+exports (
+    Mixer, Pcm, Cue, Sfx,
+    mixer_new, open_device, pump, mix_block, queue_events, play, set_cue, set_volumes, set_paused,
+    positional_gains, sfx_count, sfx_frames, BLOCK, RATE,
+    LP, BP, HP, SINE, SAW, SQUARE, TRI
+)
+
+extern malloc(n: long) -> ptr
+extern calloc(n: long, size: long) -> ptr
+extern free(p: ptr)
+
+const RATE = 48000
+const BLOCK = 512
+const VOICES = 24
+const TAU = 6.28318530717959
+
+const LP = 0
+const BP = 1
+const HP = 2
+const SINE = 0
+const SAW = 1
+const SQUARE = 2
+const TRI = 3
+
+enum Cue { Silent, Title, Mission, Paused, Victory, Defeat, Credits }
+
+// Every sound the game plays, beyond the game's own events.
+enum Sfx {
+    Shot, Carbine, Scatter, Harpoon, Reload, DryFire, Switch, Damage,
+    FootConcrete, FootMetal, FootWater, FootWade, Jump, Land,
+    Gate, Breaker, Surge, Drain, Flood, Checkpoint, Thunder, UiSelect, UiMove,
+    Warning, SentinelWarning, DroneWarning, SentinelFire, DroneFire, Hit, Crit, Impact,
+    MachineDeath, CrawlerStep, SkitterStep, Pounce, Emerge, Pickup, Hatch, FloodAlarm,
+    Shield, Slam, EelStrike, WaveWarning, Wave, WaveHit, CoreBurst, RigDown, BeamCut
+}
+
+const SFX_COUNT = 48
+
+// Interleaved int16 PCM.
+struct Pcm {
+    data: ptr
+    frames: int
+    channels: int
+}
+
+// One effect's variants and how it plays (audio.lisp's effect table).
+struct Effect {
+    variants: ptr[]
+    priority: int
+    gain: float
+    pitch: float
+    jitter: float
+    warning: bool
+}
+
+struct Voice {
+    active: bool
+    pcm: ptr
+    pos: float
+    rate: float
+    gain: float
+    left: float
+    right: float
+    positional: bool
+    x: float
+    z: float
+    lowpass: float
+    sl: float
+    sr: float
+    priority: int
+    warning: bool
+}
+
+// A music set: three (or four) stems, their bar and bar count.
+struct MusicSet {
+    exploration: ptr
+    tension: ptr
+    combat: ptr
+    boss: ptr
+    has_boss: bool
+    bar: int
+    bars: int
+    loaded: bool
+    prefix: string
+}
+
+struct Mixer {
+    effects: ptr[]
+    voices: Voice[]
+    beds: ptr[]
+    underwater: ptr
+    rig_hum: ptr
+    rig_beam: ptr
+    roar: ptr
+    sets: ptr[]
+    title: ptr
+    victory: ptr
+    defeat: ptr
+    credits: ptr
+    music_dir: string
+    // The device's stream, or null.
+    stream: ptr
+    out: ptr
+    rng: long
+    // Music: what plays, what fades out under it, and the layers.
+    cue: Cue
+    wanted: Cue
+    song: ptr
+    song_pos: int
+    song_gain: float
+    song_step: float
+    song_loops: bool
+    fade: ptr
+    fade_pos: int
+    fade_gain: float
+    fade_step: float
+    set_index: int
+    cursor: int
+    tension: float
+    combat: float
+    bar_intensity: int
+    peak: int
+    boss_on: bool
+    // Ambience: this theme's bed and the last, cross-faded.
+    theme: int
+    old_theme: int
+    bed_mix: float
+    bed_pos: int[8]
+    bed_gain: float
+    under: float
+    under_pos: int
+    rig_level: float
+    rig_beam_level: float
+    rig_l: float
+    rig_r: float
+    rig_pos: int
+    roar_level: float
+    roar_pos: int
+    duck: float
+    pause: float
+    paused: bool
+    lp_l: float
+    lp_r: float
+    uw1_l: float
+    uw1_r: float
+    uw2_l: float
+    uw2_r: float
+    env: float
+    music_volume: float
+    effects_volume: float
+    // What the tests read: how far the music has run, the bar's intensity.
+    mixed: long
+    heard_warning: bool
+    heard_sentinel: bool
+}
+
+// ------------------------------------------------------------ primitives
+
+rnd(m: *Mixer, lo: float, hi: float) -> float {
+    x = m.rng
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    m.rng = x
+    v = (x * 2685821657736338717) >> 11
+    if v < 0 { v = -v }
+    u = ((v % 16777216) as float) / 16777216.0
+    if lo >= hi { return lo }
+    return lo + (hi - lo) * u
+}
+
+// The noise generator: xorshift32, in [-1, 1).
+white(state: long[], i: int) -> float {
+    s = state[i]
+    s = s ^ ((s << 13) & 4294967295)
+    s = s ^ (s >> 17)
+    s = s ^ ((s << 5) & 4294967295)
+    s = s & 4294967295
+    state[i] = s
+    return (s as float) * 4.656613e-10 - 1.0
+}
+
+seeded(seed: int) -> long {
+    s = (((seed + 7919) as long) * 2654435761) & 4294967295
+    if s == 0 { return 1 as long }
+    return s
+}
+
+soft_clip(x: float) -> float {
+    if x > 3.0 { return 1.0 }
+    if x < -3.0 { return -1.0 }
+    return x * (27.0 + x * x) / (27.0 + 9.0 * x * x)
+}
+
+saw(ph: float, dt: float) -> float {
+    y = 2.0 * ph - 1.0
+    if ph < dt {
+        x = ph / dt
+        y = y - (2.0 * x - x * x - 1.0)
+    } else if ph > 1.0 - dt {
+        x = (ph - 1.0) / dt
+        y = y - (x * x + 2.0 * x + 1.0)
+    }
+    return y
+}
+
+frac(x: float) -> float { return x - math.floor(x) }
+
+// A state-variable filter (Zavalishin's), one channel.
+struct Svf {
+    a1: float
+    a2: float
+    a3: float
+    k: float
+    ic1: float
+    ic2: float
+}
+
+svf_tune(f: *Svf, fc: float, res: float) {
+    c = math.max_float(10.0, math.min_float(19000.0, fc))
+    g = math.tan(3.14159265 * c / (RATE as float))
+    f.k = 2.0 - 2.0 * math.max_float(0.0, math.min_float(0.97, res))
+    f.a1 = 1.0 / (1.0 + g * (g + f.k))
+    f.a2 = g * f.a1
+    f.a3 = g * f.a2
+}
+
+svf_step(f: *Svf, x: float, mode: int) -> float {
+    v3 = x - f.ic2
+    v1 = f.a1 * f.ic1 + f.a2 * v3
+    v2 = f.ic2 + f.a2 * f.ic1 + f.a3 * v3
+    f.ic1 = 2.0 * v1 - f.ic1
+    f.ic2 = 2.0 * v2 - f.ic2
+    if mode == LP { return v2 }
+    if mode == BP { return f.k * v1 }
+    return x - f.k * v1 - v2
+}
+
+// ------------------------------------------------------------ the track and its layers
+
+// A sound being rendered: left, right, the reverb send, and its length.
+struct Track {
+    l: float[]
+    r: float[]
+    rev: float[]
+    n: int
+    m: *Mixer
+}
+
+track_new(m: *Mixer, seconds: float) -> *Track {
+    t = heap.new(Track)
+    t.n = math.max_int(2, math.round(seconds * (RATE as float)) as int)
+    t.l = make([]float, t.n)
+    t.r = make([]float, t.n)
+    t.rev = make([]float, t.n)
+    t.m = m
+    return t
+}
+
+sec(s: float) -> int { return math.max_int(0, math.round(s * (RATE as float)) as int) }
+
+// A layer's settings. -1 is "the generator's default".
+struct Opts {
+    gain: float
+    pan: float
+    rev: float
+    attack: float
+    decay: float
+    release: float
+    sweep: float
+    fm_ratio: float
+    fm_index: float
+    fm_decay: float
+    cutoff: float
+    cutoff_end: float
+    res: float
+    vib_rate: float
+    vib_depth: float
+    trem_rate: float
+    trem_depth: float
+    drive: float
+    swell: bool
+    wave: int
+    am_rate: float
+    am_depth: float
+    wander: float
+    brown: bool
+    crackle: float
+    crackle_only: bool
+    stereo: bool
+    seed: int
+    hp: float
+    strike: float
+    strike_gain: float
+}
+
+opts_new() -> ptr {
+    o = heap.new(Opts)
+    o.gain = -1.0
+    o.attack = -1.0
+    o.decay = -1.0
+    o.release = -1.0
+    o.cutoff_end = -1.0
+    o.res = -1.0
+    o.hp = -1.0
+    o.strike = -1.0
+    o.strike_gain = -1.0
+    o.seed = -1
+    return o as ptr
+}
+
+opts_free(p: ptr) { heap.free(p as *Opts) }
+
+or_default(v: float, d: float) -> float { if v < 0.0 { return d } return v }
+
+opts_of(p: @into ptr) -> *Opts {
+    if p == null { return opts_new() as *Opts }
+    return p as *Opts
+}
+
+// The words a layer's block says.
+level(_ctx: ptr, g: float) { (_ctx as *Opts).gain = g }
+pan(_ctx: ptr, p: float) { (_ctx as *Opts).pan = p }
+rev(_ctx: ptr, r: float) { (_ctx as *Opts).rev = r }
+attack(_ctx: ptr, s: float) { (_ctx as *Opts).attack = s }
+decay(_ctx: ptr, s: float) { (_ctx as *Opts).decay = s }
+release(_ctx: ptr, s: float) { (_ctx as *Opts).release = s }
+sweep(_ctx: ptr, s: float) { (_ctx as *Opts).sweep = s }
+fm(_ctx: ptr, ratio: float, index: float, fall: float) {
+    o = _ctx as *Opts
+    o.fm_ratio = ratio
+    o.fm_index = index
+    o.fm_decay = fall
+}
+cutoff(_ctx: ptr, from: float, to: float) {
+    o = _ctx as *Opts
+    o.cutoff = from
+    o.cutoff_end = to
+}
+res(_ctx: ptr, r: float) { (_ctx as *Opts).res = r }
+vibrato(_ctx: ptr, rate: float, depth: float) {
+    o = _ctx as *Opts
+    o.vib_rate = rate
+    o.vib_depth = depth
+}
+tremolo(_ctx: ptr, rate: float, depth: float) {
+    o = _ctx as *Opts
+    o.trem_rate = rate
+    o.trem_depth = depth
+}
+drive(_ctx: ptr, d: float) { (_ctx as *Opts).drive = d }
+swell(_ctx: ptr) { (_ctx as *Opts).swell = true }
+wave(_ctx: ptr, w: int) { (_ctx as *Opts).wave = w }
+am(_ctx: ptr, rate: float, depth: float) {
+    o = _ctx as *Opts
+    o.am_rate = rate
+    o.am_depth = depth
+}
+wander(_ctx: ptr, w: float) { (_ctx as *Opts).wander = w }
+brown(_ctx: ptr) { (_ctx as *Opts).brown = true }
+crackle(_ctx: ptr, rate: float) { (_ctx as *Opts).crackle = rate }
+crackle_only(_ctx: ptr, rate: float) {
+    o = _ctx as *Opts
+    o.crackle = rate
+    o.crackle_only = true
+}
+stereo(_ctx: ptr) { (_ctx as *Opts).stereo = true }
+seed(_ctx: ptr, s: int) { (_ctx as *Opts).seed = s }
+hp(_ctx: ptr, f: float) { (_ctx as *Opts).hp = f }
+strike(_ctx: ptr, s: float, g: float) {
+    o = _ctx as *Opts
+    o.strike = s
+    o.strike_gain = g
+}
+
+// Write into the track at I with the layer's pan law (centre is unity each side).
+put(t: *Track, i: int, xl: float, xr: float, gl: float, gr: float, grev: float) {
+    j = i % t.n
+    t.l[j] = t.l[j] + xl * gl
+    t.r[j] = t.r[j] + xr * gr
+    t.rev[j] = t.rev[j] + 0.5 * (xl + xr) * grev
+}
+
+pan_gains(o: *Opts, gain: float) -> (float, float, float) {
+    p = math.max_float(-1.0, math.min_float(1.0, o.pan))
+    return gain * math.sqrt(1.0 - p), gain * math.sqrt(1.0 + p), gain * o.rev
+}
+
+// A pitched voice from F0 to F1.
+builder tone(t: *Track, start: float, length: float, f0: float, f1: float) with opts_new {
+    o = opts_of(_builder)
+    gain = or_default(o.gain, 0.3)
+    gl, gr, grev = pan_gains(o, gain)
+    n = sec(length)
+    s0 = sec(start)
+    att = math.max_float(1.0, or_default(o.attack, 0.002) * (RATE as float))
+    rel = math.max_float(1.0, or_default(o.release, 0.02) * (RATE as float))
+    dec = or_default(o.decay, 0.0)
+    lvl = 1.0
+    fm_level = 1.0
+    ph = 0.0
+    pm = 0.0
+    f = f0
+    dt = f / (RATE as float)
+    trem = 1.0
+    filt = Svf {}
+    res = or_default(o.res, 0.1)
+    cut_end = or_default(o.cutoff_end, o.cutoff)
+    for s in 0..n {
+        if s % 16 == 0 {
+            tt = (s as float) / (RATE as float)
+            x = (s as float) / (n as float)
+            if o.sweep > 0.0 { f = f1 + (f0 - f1) * math.exp(-tt / o.sweep) } else { f = f0 * math.pow(f1 / f0, x) }
+            if o.vib_rate > 0.0 { f = f * (1.0 + o.vib_depth * math.sin(TAU * frac(o.vib_rate * tt))) }
+            dt = f / (RATE as float)
+            if o.trem_rate > 0.0 { trem = 1.0 - o.trem_depth * 0.5 * (1.0 + math.sin(TAU * frac(o.trem_rate * tt))) }
+            if o.cutoff > 0.0 { svf_tune(&filt, o.cutoff * math.pow(cut_end / o.cutoff, x), res) }
+        }
+        y = 0.0
+        if o.wave == SAW {
+            y = saw(ph, dt)
+        } else if o.wave == SQUARE {
+            y = saw(ph, dt) - saw(frac(ph + 0.5), dt)
+        } else if o.wave == TRI {
+            y = 4.0 * math.abs_float(ph - 0.5) - 1.0
+        } else {
+            y = math.sin(TAU * (ph + o.fm_index * fm_level * math.sin(TAU * pm)))
+        }
+        if o.cutoff > 0.0 { y = svf_step(&filt, y, LP) }
+        if o.drive > 0.0 { y = soft_clip(y * (1.0 + o.drive)) / soft_clip(1.0 + o.drive) }
+        env = math.min_float(1.0, (s as float) / att) * lvl * trem
+        if (s as float) > (n as float) - rel { env = env * ((n - s) as float) / rel }
+        if o.swell {
+            x = (s as float) / (n as float)
+            env = env * x * x
+        }
+        put(t, s0 + s, env * y, env * y, gl, gr, grev)
+        if dec > 0.0 { lvl = lvl * math.exp(-1.0 / (dec * (RATE as float))) }
+        if o.fm_decay > 0.0 { fm_level = fm_level * math.exp(-1.0 / (o.fm_decay * (RATE as float))) }
+        ph = frac(ph + dt)
+        pm = frac(pm + dt * o.fm_ratio)
+    }
+    opts_free(o as ptr)
+}
+
+// Filtered noise, low-, band- or high-passed, F0 to F1.
+builder noise(t: *Track, start: float, length: float, mode: int, f0: float, f1: float) with opts_new {
+    o = opts_of(_builder)
+    gain = or_default(o.gain, 0.3)
+    gl, gr, grev = pan_gains(o, gain)
+    n = sec(length)
+    s0 = sec(start)
+    att = math.max_float(1.0, or_default(o.attack, 0.001) * (RATE as float))
+    rel = math.max_float(1.0, or_default(o.release, 0.02) * (RATE as float))
+    dec = or_default(o.decay, 0.0)
+    res = or_default(o.res, 0.2)
+    sd = o.seed
+    if sd < 0 { sd = math.round(rnd(t.m, 0.0, 999999.0)) as int }
+    gens = [seeded(sd), seeded(sd + 7777), seeded(sd + 31)]
+    fl = Svf {}
+    fr = Svf {}
+    bl = 0.0
+    br = 0.0
+    cl = 0.0
+    cr = 0.0
+    lvl = 1.0
+    amv = 0.5
+    target = 0.5
+    timer = 0
+    coef = math.min_float(1.0, 4.0 * math.max_float(o.am_rate, 0.05) / (RATE as float))
+    cprob = o.crackle / (RATE as float)
+    for s in 0..n {
+        if s % 16 == 0 {
+            tt = (s as float) / (RATE as float)
+            x = (s as float) / (n as float)
+            fc = 0.0
+            if o.sweep > 0.0 { fc = f1 + (f0 - f1) * math.exp(-tt / o.sweep) } else { fc = f0 * math.pow(f1 / f0, x) }
+            if o.wander > 0.0 { fc = fc * math.pow(2.0, o.wander * (2.0 * amv - 1.0)) }
+            svf_tune(&fl, fc, res)
+            svf_tune(&fr, fc, res)
+        }
+        if o.am_rate > 0.0 {
+            timer = timer - 1
+            if timer <= 0 {
+                timer = math.round((RATE as float) / o.am_rate) as int
+                target = 0.5 * (1.0 + white(gens, 2))
+            }
+            amv = amv + coef * (target - amv)
+        }
+        nl = 0.0
+        if !o.crackle_only { nl = white(gens, 0) }
+        nr = 0.0
+        if o.stereo { nr = white(gens, 1) }
+        if o.brown {
+            bl = 0.985 * bl + 0.15 * nl
+            nl = bl
+            br = 0.985 * br + 0.15 * nr
+            nr = br
+        }
+        if o.crackle > 0.0 {
+            if 0.5 * (1.0 + white(gens, 2)) < cprob { cl = white(gens, 2) }
+            if o.stereo && 0.5 * (1.0 + white(gens, 2)) < cprob { cr = white(gens, 2) }
+            nl = nl + 2.0 * cl
+            nr = nr + 2.0 * cr
+            cl = cl * 0.55
+            cr = cr * 0.55
+        }
+        if !o.stereo { nr = nl }
+        env = math.min_float(1.0, (s as float) / att) * lvl
+        if (s as float) > (n as float) - rel { env = env * ((n - s) as float) / rel }
+        if o.swell {
+            x = (s as float) / (n as float)
+            env = env * x * x
+        }
+        if o.am_rate > 0.0 { env = env * ((1.0 - o.am_depth) + o.am_depth * 2.0 * amv) }
+        yl = svf_step(&fl, nl, mode)
+        yr = yl
+        if o.stereo { yr = svf_step(&fr, nr, mode) }
+        put(t, s0 + s, env * yl, env * yr, gl, gr, grev)
+        if dec > 0.0 { lvl = lvl * math.exp(-1.0 / (dec * (RATE as float))) }
+    }
+    opts_free(o as ptr)
+}
+
+// Hats and clinks: six detuned squares through a high-pass.
+builder metal(t: *Track, start: float, length: float, base: float) with opts_new {
+    o = opts_of(_builder)
+    gain = or_default(o.gain, 0.2)
+    gl, gr, grev = pan_gains(o, gain)
+    n = sec(length)
+    s0 = sec(start)
+    ratios = [1.0, 1.4471, 1.617, 1.9265, 2.5028, 2.6637]
+    phases = [rnd(t.m, 0.0, 1.0), rnd(t.m, 0.0, 1.0), rnd(t.m, 0.0, 1.0), rnd(t.m, 0.0, 1.0), rnd(t.m, 0.0, 1.0), rnd(t.m, 0.0, 1.0)]
+    f = Svf {}
+    svf_tune(&f, or_default(o.hp, 7000.0), or_default(o.res, 0.2))
+    rel = math.max_float(1.0, or_default(o.release, 0.005) * (RATE as float))
+    fall = math.exp(-1.0 / (math.max_float(or_default(o.decay, 0.05), 0.0005) * (RATE as float)))
+    lvl = 1.0
+    for s in 0..n {
+        x = 0.0
+        for k in 0..6 {
+            x = x + (if phases[k] < 0.5 { 0.16 } else { -0.16 })
+            phases[k] = frac(phases[k] + base * ratios[k] / (RATE as float))
+        }
+        y = svf_step(&f, x, HP)
+        env = lvl * math.min_float(1.0, (s as float) / 24.0)
+        if (s as float) > (n as float) - rel { env = env * ((n - s) as float) / rel }
+        put(t, s0 + s, env * y, env * y, gl, gr, grev)
+        lvl = lvl * fall
+    }
+    opts_free(o as ptr)
+}
+
+// A struck body: partials at F0 times RATIOS, each with its own decay and level.
+builder resonator(t: *Track, start: float, length: float, f0: float, ratios: float[], decays: float[], amps: float[]) with opts_new {
+    o = opts_of(_builder)
+    gain = or_default(o.gain, 0.3)
+    gl, gr, grev = pan_gains(o, gain)
+    n = sec(length)
+    s0 = sec(start)
+    k = ratios.len
+    inc = make([]float, k)
+    ph = make([]float, k)
+    lv = make([]float, k)
+    fall = make([]float, k)
+    for i in 0..k {
+        inc[i] = math.min_float(0.45, f0 * ratios[i] / (RATE as float))
+        ph[i] = rnd(t.m, 0.0, 1.0)
+        lv[i] = amps[i]
+        fall[i] = math.exp(-1.0 / (decays[i] * (RATE as float)))
+    }
+    sd = o.seed
+    if sd < 0 { sd = math.round(rnd(t.m, 0.0, 999999.0)) as int }
+    gens = [seeded(sd)]
+    hit = 1.0
+    hit_fall = math.exp(-1.0 / (math.max_float(or_default(o.strike, 0.003), 0.0002) * (RATE as float)))
+    sg = or_default(o.strike_gain, 0.4)
+    for s in 0..n {
+        x = sg * hit * white(gens, 0)
+        for i in 0..k {
+            x = x + lv[i] * math.sin(TAU * ph[i])
+            ph[i] = frac(ph[i] + inc[i])
+            lv[i] = lv[i] * fall[i]
+        }
+        hit = hit * hit_fall
+        env = math.min_float(1.0, (s as float) / 12.0)
+        if n - s < 192 { env = env * ((n - s) as float) / 192.0 }
+        put(t, s0 + s, env * x, env * x, gl, gr, grev)
+    }
+    opts_free(o as ptr)
+}
+
+// Freeverb, from the reverb send into the left and right.
+freeverb(t: *Track, room: float, damp: float, wet: float, predelay: float, passes: int) {
+    combs = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+    alls = [556, 441, 341, 225]
+    n = t.n
+    pre = math.min_int(n - 1, sec(predelay))
+    for ch in 0..2 {
+        spread = if ch == 0 { 0 } else { 23 }
+        bufs = make([]float[], 12)
+        lens = make([]int, 12)
+        pos = make([]int, 12)
+        stores = make([]float, 8)
+        for i in 0..8 {
+            lens[i] = math.round(((combs[i] + spread) as float) * 1.0884) as int
+            bufs[i] = make([]float, lens[i])
+        }
+        for i in 0..4 {
+            lens[8 + i] = math.round(((alls[i] + spread) as float) * 1.0884) as int
+            bufs[8 + i] = make([]float, lens[8 + i])
+        }
+        for pass in 0..passes {
+            last = pass == passes - 1
+            for i in 0..n {
+                src = i - pre
+                if src < 0 { src = if passes > 1 { src + n } else { -1 } }
+                inp = 0.0
+                if src >= 0 { inp = t.rev[src] }
+                x = 1e-15 + 0.015 * inp
+                acc = 0.0
+                for c in 0..8 {
+                    o = bufs[c][pos[c]]
+                    stores[c] = o * (1.0 - damp) + stores[c] * damp
+                    bufs[c][pos[c]] = x + stores[c] * room
+                    pos[c] = (pos[c] + 1) % lens[c]
+                    acc = acc + o
+                }
+                for a in 8..12 {
+                    bo = bufs[a][pos[a]]
+                    bufs[a][pos[a]] = acc + 0.5 * bo
+                    acc = bo - acc
+                    pos[a] = (pos[a] + 1) % lens[a]
+                }
+                if last {
+                    if ch == 0 { t.l[i] = t.l[i] + 3.0 * wet * acc } else { t.r[i] = t.r[i] + 3.0 * wet * acc }
+                }
+            }
+        }
+    }
+}
+
+// The finished sound: its reverb, trimmed of silence, faded, normalised to
+// PEAK and kept as int16.
+finish(t: *Track, is_stereo: bool, room: float, damp: float, peak: float) -> *Pcm {
+    any_rev = false
+    for x in t.rev {
+        if x != 0.0 {
+            any_rev = true
+            break
+        }
+    }
+    if any_rev { freeverb(t, room, damp, 1.0, 0.008, 1) }
+    last = 0
+    for i in 0..t.n {
+        if math.abs_float(t.l[i]) > 0.0001 || math.abs_float(t.r[i]) > 0.0001 { last = i }
+    }
+    frames = math.max_int(2, math.min_int(t.n, last + 64))
+    top = 0.0
+    for i in 0..frames {
+        fade = math.min_float(1.0, ((frames - i) as float) / 64.0)
+        t.l[i] = t.l[i] * fade
+        t.r[i] = t.r[i] * fade
+        top = math.max_float(top, math.max_float(math.abs_float(t.l[i]), math.abs_float(t.r[i])))
+    }
+    scale = if top > 0.0 { peak / top } else { 0.0 }
+    channels = if is_stereo { 2 } else { 1 }
+    p = heap.new(Pcm)
+    p.frames = frames
+    p.channels = channels
+    p.data = malloc((frames * channels * 2) as long)
+    for i in 0..frames {
+        if is_stereo {
+            mem.set_int16(p.data, i * 4, pcm16(t.l[i] * scale))
+            mem.set_int16(p.data, i * 4 + 2, pcm16(t.r[i] * scale))
+        } else {
+            mem.set_int16(p.data, i * 2, pcm16(0.5 * (t.l[i] + t.r[i]) * scale))
+        }
+    }
+    heap.free(t)
+    return p
+}
+
+pcm16(x: float) -> int {
+    return math.max_int(-32768, math.min_int(32767, math.round(x * 32768.0) as int))
+}
+
+sample(p: *Pcm, frame: int, ch: int) -> float {
+    c = if p.channels == 2 { ch } else { 0 }
+    return (mem.get_int16(p.data, (frame * p.channels + c) * 2) as float) / 32768.0
+}
+
+// ------------------------------------------------------------ the sounds
+
+// SFX recipes. Each renders one variant into a fresh track; the mixer's
+// generator is seeded per sound and variant, so the same sounds come every run.
+const KEY_SHOT = 0
+
+recipe(m: *Mixer, which: Sfx, v: int) -> *Pcm {
+    m.rng = (101 + 7919 * v + 31 * (which as int)) as long
+    return match which {
+        Shot -> sfx_shot(m)
+        Carbine -> sfx_carbine(m)
+        Scatter -> sfx_scatter(m)
+        Harpoon -> sfx_harpoon(m)
+        Reload -> sfx_reload(m)
+        DryFire -> sfx_dry_fire(m)
+        Switch -> sfx_switch(m, v)
+        Damage -> sfx_damage(m)
+        FootConcrete -> sfx_foot_concrete(m)
+        FootMetal -> sfx_foot_metal(m)
+        FootWater -> sfx_foot_water(m)
+        FootWade -> sfx_foot_wade(m)
+        Jump -> sfx_jump(m)
+        Land -> sfx_land(m)
+        Gate -> sfx_gate(m)
+        Breaker -> sfx_breaker(m)
+        Surge -> sfx_surge(m)
+        Drain -> sfx_drain(m)
+        Flood -> sfx_flood(m)
+        Checkpoint -> sfx_checkpoint(m)
+        Thunder -> sfx_thunder(m, v)
+        UiSelect -> sfx_ui_select(m)
+        UiMove -> sfx_ui_move(m)
+        Warning -> sfx_crawler_warning(m)
+        SentinelWarning -> sfx_sentinel_warning(m)
+        DroneWarning -> sfx_drone_warning(m)
+        SentinelFire -> sfx_sentinel_fire(m)
+        DroneFire -> sfx_drone_fire(m)
+        Hit -> sfx_hit(m)
+        Crit -> sfx_crit(m)
+        Impact -> sfx_impact(m, v)
+        MachineDeath -> sfx_machine_death(m)
+        CrawlerStep -> sfx_crawler_step(m, v)
+        SkitterStep -> sfx_skitter_step(m, v)
+        Pounce -> sfx_pounce(m)
+        Emerge -> sfx_emerge(m)
+        Pickup -> sfx_pickup(m)
+        Hatch -> sfx_hatch(m)
+        FloodAlarm -> sfx_flood_alarm(m)
+        Shield -> sfx_shield(m)
+        Slam -> sfx_slam(m)
+        EelStrike -> sfx_eel_strike(m)
+        WaveWarning -> sfx_wave_warning(m)
+        Wave -> sfx_wave(m)
+        WaveHit -> sfx_wave_hit(m)
+        CoreBurst -> sfx_core_burst(m)
+        RigDown -> sfx_rig_down(m)
+        BeamCut -> sfx_beam_cut(m)
+    }
+}
+
+// ---- weapons
+
+sfx_shot(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.9)
+    p = rnd(m, 0.94, 1.06)
+    noise(t, 0.0, 0.02, HP, 2600.0 * p, 2600.0 * p) { decay(0.003) level(1.0) rev(0.3) }
+    noise(t, 0.0, 0.12, BP, 1250.0 * p, 1250.0 * p) { res(0.35) decay(0.024) level(0.75) rev(0.45) }
+    tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) drive(1.0) }
+    resonator(t, 0.004, 0.5, 1350.0 * p, [1.0, 1.47, 2.31, 3.1], [0.09, 0.07, 0.05, 0.04], [1.0, 0.7, 0.5, 0.3]) {
+        level(0.06) rev(0.9) strike(0.003, 0.0) pan(rnd(t.m, -0.3, 0.3))
+    }
+    metal(t, 0.045, 0.05, 900.0 * p) { hp(3000.0) decay(0.01) level(0.25) }
+    return finish(t, true, 0.55, 0.5, 0.62)
+}
+
+sfx_carbine(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.7)
+    p = rnd(m, 0.95, 1.05)
+    noise(t, 0.0, 0.02, HP, 4200.0 * p, 4200.0 * p) { decay(0.0035) level(1.1) rev(0.25) }
+    noise(t, 0.0, 0.1, BP, 1900.0 * p, 1900.0 * p) { res(0.3) decay(0.02) level(0.8) rev(0.4) }
+    tone(t, 0.0, 0.16, 210.0 * p, 70.0 * p) { sweep(0.012) decay(0.04) level(0.95) drive(1.6) }
+    resonator(t, 0.003, 0.4, 1700.0 * p, [1.0, 1.53, 2.47], [0.07, 0.05, 0.04], [1.0, 0.6, 0.4]) { level(0.05) rev(0.9) strike(0.003, 0.0) }
+    metal(t, 0.032, 0.04, 1100.0 * p) { hp(3500.0) decay(0.008) level(0.3) }
+    return finish(t, true, 0.5, 0.4, 0.66)
+}
+
+sfx_scatter(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.6)
+    p = rnd(m, 0.95, 1.05)
+    tone(t, 0.0, 0.45, 120.0 * p, 38.0 * p) { sweep(0.04) decay(0.18) level(1.0) drive(2.0) rev(0.3) }
+    noise(t, 0.0, 0.4, LP, 2600.0, 380.0) { decay(0.12) level(1.1) rev(0.5) }
+    noise(t, 0.0, 0.03, HP, 1800.0, 1800.0) { decay(0.006) level(0.9) }
+    for at in [0.45, 0.62] {
+        f = rnd(m, 1300.0, 1700.0)
+        noise(t, at, 0.05, BP, f, f) { res(0.4) decay(0.03) level(0.4) pan(-0.15) }
+        metal(t, at, 0.04, rnd(m, 650.0, 750.0)) { hp(2200.0) decay(0.015) level(0.35) pan(-0.15) }
+        resonator(t, at + 0.01, 0.15, rnd(m, 2000.0, 2400.0), [1.0, 1.6, 2.7], [0.03, 0.02, 0.015], [1.0, 0.6, 0.4]) { level(0.12) pan(-0.15) }
+    }
+    return finish(t, true, 0.75, 0.45, 0.72)
+}
+
+sfx_harpoon(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.8)
+    p = rnd(m, 0.95, 1.05)
+    tone(t, 0.0, 0.2, 140.0 * p, 55.0 * p) { sweep(0.015) decay(0.06) level(0.9) drive(1.2) }
+    noise(t, 0.0, 0.08, LP, 1500.0, 1500.0) { decay(0.02) level(0.7) }
+    noise(t, 0.01, 0.35, HP, 3000.0, 3000.0) { attack(0.005) decay(0.08) level(0.35) stereo() }
+    noise(t, 0.03, 0.6, BP, 3200.0 * p, 1300.0 * p) { res(0.35) attack(0.02) decay(0.2) level(0.3) pan(0.2) }
+    metal(t, 0.0, 0.04, 900.0 * p) { hp(2500.0) decay(0.012) level(0.3) }
+    return finish(t, true, 0.5, 0.45, 0.62)
+}
+
+sfx_reload(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.15)
+    p = rnd(m, 0.96, 1.04)
+    metal(t, 0.05, 0.03, 1200.0 * p) { hp(2500.0) decay(0.008) level(0.5) pan(0.2) }
+    noise(t, 0.08, 0.18, BP, 2000.0, 2000.0) { attack(0.05) decay(0.06) level(0.25) pan(0.2) }
+    tone(t, 0.48, 0.06, 320.0 * p, 150.0 * p) { sweep(0.01) decay(0.02) level(0.6) pan(0.1) }
+    metal(t, 0.48, 0.03, 950.0 * p) { hp(2000.0) decay(0.01) level(0.45) pan(0.1) }
+    resonator(t, 0.485, 0.12, 1800.0 * p, [1.0, 1.7, 2.9], [0.03, 0.02, 0.01], [1.0, 0.5, 0.3]) { level(0.15) pan(0.1) }
+    noise(t, 0.76, 0.09, BP, 1500.0, 4200.0) { res(0.3) attack(0.01) decay(0.05) level(0.35) }
+    metal(t, 0.86, 0.04, 1300.0 * p) { hp(3000.0) decay(0.012) level(0.6) }
+    resonator(t, 0.862, 0.15, 3200.0 * p, [1.0, 1.45, 2.2], [0.04, 0.03, 0.02], [1.0, 0.6, 0.3]) { level(0.2) rev(0.3) }
+    return finish(t, true, 0.4, 0.5, 0.45)
+}
+
+sfx_dry_fire(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.2)
+    p = rnd(m, 0.93, 1.07)
+    metal(t, 0.0, 0.03, 1500.0 * p) { hp(3000.0) decay(0.006) level(0.6) }
+    resonator(t, 0.0, 0.08, 3100.0 * p, [1.0, 1.53], [0.02, 0.012], [1.0, 0.5]) { level(0.25) }
+    return finish(t, false, 0.6, 0.45, 0.38)
+}
+
+sfx_switch(m: *Mixer, v: int) -> *Pcm {
+    t = track_new(m, 0.5)
+    noise(t, 0.0, 0.2, BP, 1200.0, 1200.0) { attack(0.08) decay(0.05) level(0.3) pan(-0.2) seed(v + 5) }
+    metal(t, 0.15, 0.03, rnd(m, 1000.0, 1300.0)) { hp(2500.0) decay(0.008) level(0.45) }
+    resonator(t, 0.28, 0.14, rnd(m, 1500.0, 1800.0), [1.0, 1.6, 2.4], [0.035, 0.02, 0.015], [1.0, 0.5, 0.3]) { level(0.3) }
+    return finish(t, true, 0.6, 0.45, 0.36)
+}
+
+// ---- the runner
+
+sfx_damage(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.55)
+    p = rnd(m, 0.9, 1.1)
+    tone(t, 0.0, 0.2, 115.0 * p, 55.0 * p) { sweep(0.02) decay(0.08) level(0.9) drive(1.2) }
+    noise(t, 0.0, 0.12, LP, 900.0, 900.0) { decay(0.04) level(0.7) }
+    tone(t, 0.02, 0.3, 125.0 * p, 95.0 * p) { wave(SAW) cutoff(750.0, 450.0) res(0.75) attack(0.02) decay(0.12) level(0.35) }
+    noise(t, 0.02, 0.25, BP, 950.0 * p, 600.0 * p) { res(0.6) attack(0.015) decay(0.09) level(0.3) }
+    return finish(t, true, 0.4, 0.45, 0.58)
+}
+
+sfx_foot_concrete(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.25)
+    f = rnd(m, 350.0, 480.0)
+    noise(t, 0.0, 0.1, LP, f, f) { decay(0.028) level(0.7) }
+    noise(t, 0.0, 0.06, HP, 3200.0, 3200.0) { decay(0.012) crackle(900.0) level(0.25) }
+    tone(t, 0.0, 0.06, rnd(m, 85.0, 100.0), 55.0) { sweep(0.01) decay(0.025) level(0.35) }
+    return finish(t, false, 0.6, 0.45, 0.24)
+}
+
+sfx_foot_metal(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.35)
+    noise(t, 0.0, 0.06, LP, 600.0, 600.0) { decay(0.02) level(0.5) }
+    resonator(t, 0.0, 0.3, rnd(m, 260.0, 380.0), [1.0, 2.17, 3.41, 4.93, 6.3], [0.12, 0.08, 0.06, 0.05, 0.035], [1.0, 0.7, 0.5, 0.35, 0.25]) {
+        level(0.3) strike(0.003, 0.2)
+    }
+    metal(t, 0.0, 0.05, rnd(m, 500.0, 700.0)) { hp(4000.0) decay(0.02) level(0.2) }
+    return finish(t, false, 0.6, 0.45, 0.26)
+}
+
+blips(m: *Mixer, t: *Track, count: int, lo: float, hi: float, from: float, to: float, len: float, rise: float, fall: float, g: float) {
+    for _i in 0..count {
+        f = rnd(m, lo, hi)
+        at = rnd(m, from, to)
+        tone(t, at, len, f, rise * f) { decay(fall) level(g) }
+    }
+}
+
+sfx_foot_water(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.45)
+    noise(t, 0.0, 0.18, BP, 500.0, 2200.0) { res(0.3) attack(0.005) decay(0.08) level(0.6) }
+    noise(t, 0.0, 0.1, LP, 300.0, 300.0) { decay(0.04) level(0.35) }
+    blips(m, t, 3, 450.0, 800.0, 0.03, 0.2, 0.03, 2.1, 0.012, 0.15)
+    return finish(t, false, 0.6, 0.45, 0.3)
+}
+
+sfx_foot_wade(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.7)
+    noise(t, 0.0, 0.45, BP, 300.0, 1300.0) { res(0.25) attack(0.04) decay(0.16) level(0.6) }
+    noise(t, 0.0, 0.5, LP, 260.0, 260.0) { brown() attack(0.05) decay(0.18) level(0.6) }
+    blips(m, t, 4, 300.0, 650.0, 0.08, 0.4, 0.04, 1.8, 0.015, 0.12)
+    return finish(t, false, 0.6, 0.45, 0.32)
+}
+
+sfx_jump(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.3)
+    noise(t, 0.0, 0.15, BP, 1500.0, 1500.0) { attack(0.02) decay(0.05) level(0.35) }
+    metal(t, 0.02, 0.06, 800.0) { hp(5000.0) decay(0.03) level(0.2) }
+    tone(t, 0.0, 0.08, 140.0, 90.0) { decay(0.03) level(0.2) }
+    return finish(t, false, 0.6, 0.45, 0.24)
+}
+
+sfx_land(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.4)
+    tone(t, 0.0, 0.2, rnd(m, 95.0, 110.0), 48.0) { sweep(0.02) decay(0.07) level(0.85) }
+    noise(t, 0.0, 0.15, LP, 520.0, 520.0) { decay(0.05) level(0.6) }
+    metal(t, 0.01, 0.08, 760.0) { hp(4500.0) decay(0.03) level(0.2) }
+    return finish(t, false, 0.6, 0.45, 0.42)
+}
+
+// ---- the world
+
+clank(t: *Track, at: float, f: float) {
+    resonator(t, at, 2.0, f, [1.0, 1.52, 2.47, 3.33, 4.4], [1.2, 0.9, 0.7, 0.5, 0.4], [1.0, 0.7, 0.5, 0.35, 0.25]) { level(0.45) rev(0.6) strike(0.003, 0.6) }
+    tone(t, at, 0.8, 70.0, 40.0) { sweep(0.06) decay(0.35) level(0.6) rev(0.3) }
+}
+
+sfx_gate(m: *Mixer) -> *Pcm {
+    t = track_new(m, 3.6)
+    clank(t, 0.0, 140.0)
+    noise(t, 0.1, 2.5, HP, 2600.0, 2600.0) { attack(0.3) release(0.6) am(6.0, 0.3) level(0.12) stereo() rev(0.3) }
+    tone(t, 0.1, 2.5, 55.0, 62.0) { wave(SAW) cutoff(320.0, 320.0) res(0.4) attack(0.25) release(0.5) tremolo(7.0, 0.2) level(0.25) rev(0.3) }
+    tone(t, 0.1, 2.5, 220.0, 330.0) { attack(0.4) release(0.5) level(0.04) rev(0.4) }
+    clank(t, 2.65, 110.0)
+    return finish(t, true, 0.88, 0.5, 0.6)
+}
+
+sfx_breaker(m: *Mixer) -> *Pcm {
+    t = track_new(m, 2.8)
+    tone(t, 0.0, 0.5, 80.0, 45.0) { sweep(0.03) decay(0.15) level(0.95) drive(1.5) rev(0.3) }
+    resonator(t, 0.0, 0.6, 700.0, [1.0, 1.43, 2.2, 3.1], [0.2, 0.15, 0.1, 0.08], [1.0, 0.6, 0.4, 0.3]) { level(0.35) strike(0.003, 0.7) rev(0.4) }
+    tone(t, 0.05, 2.5, 50.0, 50.0) { wave(SAW) cutoff(900.0, 900.0) res(0.3) attack(0.25) decay(1.3) release(0.4) level(0.3) rev(0.3) }
+    tone(t, 0.05, 2.5, 100.0, 100.0) { wave(SQUARE) cutoff(1600.0, 1600.0) attack(0.2) decay(1.0) release(0.4) tremolo(50.0, 0.4) level(0.1) }
+    noise(t, 0.03, 1.6, HP, 3000.0, 3000.0) { crackle_only(50.0) decay(0.6) level(0.6) stereo() }
+    return finish(t, true, 0.75, 0.45, 0.62)
+}
+
+sfx_surge(m: *Mixer) -> *Pcm {
+    t = track_new(m, 3.4)
+    d = rnd(m, 0.0, 0.4)
+    f = rnd(m, 1400.0, 2200.0)
+    noise(t, d, 0.35, HP, f, f) { decay(0.07) crackle(250.0) level(0.45) stereo() rev(0.5) pan(rnd(t.m, -0.5, 0.5)) }
+    noise(t, d + 0.05, 2.6, LP, 120.0, 120.0) { brown() attack(0.15) decay(1.0) am(3.0, 0.6) level(0.8) stereo() rev(0.3) }
+    noise(t, 0.3, 2.9, BP, rnd(m, 600.0, 900.0), rnd(m, 350.0, 500.0)) { res(0.15) attack(0.9) release(1.4) am(6.0, 0.4) level(0.55) stereo() rev(0.3) }
+    noise(t, 0.6, 2.4, HP, 2500.0, 2500.0) { attack(0.7) release(1.2) level(0.12) stereo() rev(0.4) }
+    tone(t, d + 0.1, 1.2, 70.0, 34.0) { sweep(0.15) decay(0.5) level(0.45) rev(0.3) }
+    return finish(t, true, 0.85, 0.55, 0.55)
+}
+
+sfx_drain(m: *Mixer) -> *Pcm {
+    t = track_new(m, 4.4)
+    noise(t, 0.0, 4.0, LP, 520.0, 240.0) { res(0.3) brown() am(4.0, 0.7) attack(0.2) decay(2.2) release(1.0) level(0.6) stereo() rev(0.3) }
+    for _i in 0..60 {
+        at = 3.5 * math.pow(rnd(m, 0.0, 1.0), 1.6)
+        f = rnd(m, 200.0, 600.0)
+        tone(t, at, rnd(m, 0.03, 0.06), f, 1.8 * f) { decay(0.02) level(rnd(t.m, 0.1, 0.2)) pan(rnd(t.m, -0.6, 0.6)) rev(0.4) }
+    }
+    noise(t, 3.3, 0.6, BP, 300.0, 1200.0) { res(0.4) attack(0.1) release(0.2) level(0.3) rev(0.3) }
+    return finish(t, true, 0.82, 0.55, 0.5)
+}
+
+sfx_flood(m: *Mixer) -> *Pcm {
+    t = track_new(m, 4.4)
+    noise(t, 0.0, 4.0, BP, 800.0, 800.0) { res(0.1) attack(1.0) release(1.2) am(5.0, 0.4) level(0.55) stereo() rev(0.3) }
+    noise(t, 0.0, 4.0, LP, 300.0, 300.0) { brown() attack(1.2) release(1.2) level(0.5) stereo() }
+    for _i in 0..10 {
+        f = rnd(m, 1500.0, 3000.0)
+        noise(t, rnd(m, 0.3, 3.5), 0.3, BP, f, f) { decay(0.08) level(0.3) pan(rnd(t.m, -0.7, 0.7)) rev(0.3) }
+    }
+    return finish(t, true, 0.82, 0.5, 0.55)
+}
+
+sfx_checkpoint(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.8)
+    tone(t, 0.0, 1.2, 587.33, 587.33) { fm(2.0, 0.8, 0.3) decay(0.5) level(0.4) rev(0.5) pan(-0.2) }
+    tone(t, 0.14, 1.4, 880.0, 880.0) { fm(2.0, 0.8, 0.3) decay(0.6) level(0.35) rev(0.5) pan(0.2) }
+    return finish(t, true, 0.7, 0.45, 0.34)
+}
+
+sfx_thunder(m: *Mixer, v: int) -> *Pcm {
+    t = track_new(m, 6.5)
+    if v % 2 == 0 { noise(t, 0.0, 0.4, HP, 1500.0, 1500.0) { decay(0.08) crackle(200.0) level(0.5) stereo() rev(0.4) } }
+    noise(t, 0.05, 5.5, LP, 140.0, 140.0) { res(0.2) brown() attack(0.25) decay(1.8) am(3.0, 0.8) level(1.0) stereo() rev(0.3) }
+    noise(t, 0.1, 5.0, LP, 60.0, 60.0) { brown() attack(0.4) decay(2.0) level(0.8) am(1.5, 0.6) }
+    return finish(t, true, 0.92, 0.6, 0.6)
+}
+
+sfx_hatch(m: *Mixer) -> *Pcm {
+    t = track_new(m, 3.2)
+    for at in [0.0, 0.12] {
+        tone(t, at, 0.3, 95.0, 50.0) { sweep(0.03) decay(0.08) level(0.6) drive(1.2) }
+        resonator(t, at, 0.5, rnd(m, 500.0, 650.0), [1.0, 1.47, 2.3], [0.15, 0.1, 0.07], [1.0, 0.6, 0.4]) { level(0.3) strike(0.003, 0.5) rev(0.3) }
+    }
+    noise(t, 0.2, 1.4, HP, 2200.0, 900.0) { attack(0.02) decay(0.45) level(0.6) stereo() rev(0.3) }
+    tone(t, 0.5, 2.0, 48.0, 40.0) { wave(SAW) cutoff(260.0, 520.0) res(0.7) attack(0.3) release(0.6) level(0.28) rev(0.5) }
+    resonator(t, 2.6, 1.0, 120.0, [1.0, 1.52, 2.47, 3.33], [0.9, 0.6, 0.4, 0.3], [1.0, 0.7, 0.5, 0.35]) { level(0.45) strike(0.003, 0.6) rev(0.5) }
+    tone(t, 2.6, 0.6, 70.0, 38.0) { sweep(0.05) decay(0.25) level(0.55) rev(0.3) }
+    return finish(t, true, 0.85, 0.5, 0.62)
+}
+
+sfx_flood_alarm(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.9)
+    for i in 0..3 {
+        at = 0.5 * (i as float)
+        tone(t, at, 0.44, 360.0, 820.0) { wave(SQUARE) cutoff(3200.0, 3200.0) res(0.3) attack(0.02) release(0.06) level(0.4) rev(0.4) pan(-0.15) }
+        tone(t, at, 0.44, 540.0, 1230.0) { wave(SAW) cutoff(2800.0, 2800.0) attack(0.02) release(0.06) level(0.18) rev(0.4) pan(0.15) }
+    }
+    return finish(t, true, 0.8, 0.5, 0.58)
+}
+
+sfx_wave_warning(m: *Mixer) -> *Pcm {
+    t = track_new(m, 3.4)
+    tone(t, 0.0, 2.4, 98.0, 98.0) { wave(SAW) cutoff(650.0, 650.0) res(0.3) attack(0.25) release(0.6) level(0.45) rev(0.6) pan(-0.1) }
+    tone(t, 0.0, 2.4, 147.0, 147.0) { wave(SAW) cutoff(750.0, 750.0) attack(0.3) release(0.6) level(0.3) rev(0.6) pan(0.1) }
+    tone(t, 0.0, 2.4, 49.0, 49.0) { attack(0.3) release(0.6) level(0.3) }
+    return finish(t, true, 0.93, 0.4, 0.6)
+}
+
+sfx_wave(m: *Mixer) -> *Pcm {
+    t = track_new(m, 3.2)
+    noise(t, 0.0, 3.0, BP, 450.0, 900.0) { res(0.1) attack(0.25) decay(1.1) am(7.0, 0.4) level(0.9) stereo() rev(0.2) }
+    noise(t, 0.15, 1.6, HP, 2500.0, 2500.0) { attack(0.05) decay(0.5) level(0.35) stereo() }
+    noise(t, 0.0, 2.5, LP, 180.0, 180.0) { brown() attack(0.1) decay(0.8) level(0.7) stereo() }
+    tone(t, 0.2, 0.8, 80.0, 36.0) { sweep(0.1) decay(0.3) level(0.5) }
+    return finish(t, true, 0.6, 0.5, 0.68)
+}
+
+sfx_wave_hit(m: *Mixer) -> *Pcm {
+    t = track_new(m, 2.0)
+    tone(t, 0.0, 0.4, 110.0, 45.0) { sweep(0.03) decay(0.12) level(0.9) drive(1.5) }
+    noise(t, 0.0, 1.8, LP, 900.0, 350.0) { attack(0.03) decay(0.6) am(9.0, 0.5) level(0.8) stereo() }
+    for _i in 0..10 {
+        f = rnd(m, 250.0, 650.0)
+        tone(t, rnd(m, 0.1, 1.4), 0.05, f, 2.0 * f) { decay(0.02) level(0.1) pan(rnd(t.m, -0.6, 0.6)) }
+    }
+    return finish(t, true, 0.5, 0.45, 0.7)
+}
+
+sfx_pickup(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.7)
+    tone(t, 0.0, 0.35, 659.26, 659.26) { fm(2.0, 0.7, 0.08) decay(0.12) level(0.4) }
+    tone(t, 0.07, 0.5, 987.77, 987.77) { fm(2.0, 0.6, 0.08) decay(0.18) level(0.38) }
+    metal(t, 0.0, 0.02, 1500.0) { hp(4000.0) decay(0.005) level(0.15) }
+    return finish(t, false, 0.6, 0.45, 0.36)
+}
+
+sfx_ui_select(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.35)
+    tone(t, 0.0, 0.15, 880.0, 880.0) { fm(2.0, 1.0, 0.05) decay(0.06) level(0.4) }
+    tone(t, 0.06, 0.25, 1320.0, 1320.0) { fm(2.0, 0.8, 0.05) decay(0.09) level(0.35) }
+    return finish(t, false, 0.6, 0.45, 0.3)
+}
+
+sfx_ui_move(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.1)
+    tone(t, 0.0, 0.06, 1400.0, 1400.0) { decay(0.015) level(0.4) }
+    noise(t, 0.0, 0.02, HP, 6000.0, 6000.0) { decay(0.004) level(0.1) }
+    return finish(t, false, 0.6, 0.45, 0.2)
+}
+
+// ---- machines
+
+sfx_crawler_warning(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.24)
+    p = rnd(m, 0.95, 1.05)
+    for i in 0..3 {
+        tone(t, 0.045 * (i as float), 0.04, 2700.0 * p, 1650.0 * p) { wave(SQUARE) cutoff(5200.0, 5200.0) decay(0.016) level(0.45) }
+    }
+    for _i in 0..6 {
+        metal(t, rnd(m, 0.0, 0.19), 0.012, rnd(m, 1800.0, 2600.0)) { hp(5000.0) decay(0.004) level(0.35) }
+    }
+    tone(t, 0.0, 0.2, 300.0 * p, 260.0 * p) { wave(SAW) cutoff(1500.0, 1500.0) tremolo(60.0, 1.0) level(0.18) }
+    return finish(t, false, 0.6, 0.45, 0.62)
+}
+
+sfx_sentinel_warning(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.05)
+    tone(t, 0.0, 1.0, 260.0, 1300.0) { wave(SAW) cutoff(3500.0, 3500.0) res(0.5) attack(0.05) release(0.05) tremolo(14.0, 0.4) level(0.32) }
+    tone(t, 0.0, 1.0, 520.0, 2600.0) { attack(0.05) release(0.05) level(0.16) }
+    noise(t, 0.0, 1.0, HP, 6000.0, 6000.0) { swell() level(0.06) }
+    return finish(t, false, 0.6, 0.45, 0.6)
+}
+
+sfx_drone_warning(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.7)
+    tone(t, 0.0, 0.65, 900.0, 2300.0) { attack(0.04) release(0.05) tremolo(32.0, 0.6) level(0.3) }
+    tone(t, 0.0, 0.65, 945.0, 2420.0) { attack(0.04) release(0.05) level(0.15) }
+    tone(t, 0.0, 0.65, 110.0, 150.0) { wave(SQUARE) cutoff(1800.0, 1800.0) tremolo(32.0, 0.8) level(0.12) }
+    return finish(t, false, 0.6, 0.45, 0.55)
+}
+
+sfx_sentinel_fire(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.8)
+    tone(t, 0.0, 0.5, 2400.0, 120.0) { sweep(0.05) fm(1.5, 3.0, 0.1) decay(0.2) level(0.5) rev(0.3) }
+    noise(t, 0.0, 0.3, BP, 3000.0, 500.0) { decay(0.1) level(0.4) }
+    tone(t, 0.0, 0.3, 90.0, 45.0) { sweep(0.03) decay(0.1) level(0.5) }
+    return finish(t, false, 0.6, 0.45, 0.62)
+}
+
+sfx_drone_fire(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.45)
+    tone(t, 0.0, 0.3, 3400.0, 650.0) { sweep(0.03) fm(2.5, 2.0, 0.05) decay(0.09) level(0.5) }
+    noise(t, 0.0, 0.08, BP, 4200.0, 4200.0) { decay(0.03) level(0.35) }
+    tone(t, 0.0, 0.12, 170.0, 90.0) { decay(0.04) level(0.35) }
+    return finish(t, false, 0.6, 0.45, 0.5)
+}
+
+sfx_hit(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.35)
+    resonator(t, 0.0, 0.3, rnd(m, 1500.0, 2300.0), [1.0, 1.59, 2.41, 3.17], [0.12, 0.09, 0.07, 0.05], [1.0, 0.7, 0.5, 0.35]) { level(0.4) strike(0.003, 0.3) }
+    noise(t, 0.0, 0.2, HP, 4000.0, 4000.0) { crackle_only(400.0) decay(0.06) level(0.5) }
+    noise(t, 0.0, 0.02, HP, 3000.0, 3000.0) { decay(0.003) level(0.5) }
+    return finish(t, false, 0.6, 0.45, 0.46)
+}
+
+sfx_crit(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.6)
+    f = rnd(m, 3000.0, 3500.0)
+    resonator(t, 0.0, 0.55, f, [1.0, 2.76, 5.4], [0.28, 0.16, 0.08], [1.0, 0.5, 0.25]) { level(0.45) strike(0.003, 0.2) }
+    tone(t, 0.0, 0.25, 0.8 * f, 0.8 * f) { fm(3.5, 1.5, 0.05) decay(0.08) level(0.25) }
+    noise(t, 0.0, 0.02, HP, 6000.0, 6000.0) { decay(0.003) level(0.4) }
+    return finish(t, false, 0.6, 0.45, 0.5)
+}
+
+sfx_impact(m: *Mixer, v: int) -> *Pcm {
+    t = track_new(m, 0.4)
+    noise(t, 0.0, 0.1, LP, 800.0, 800.0) { decay(0.03) level(0.6) }
+    noise(t, 0.0, 0.3, LP, 2500.0, 2500.0) { crackle_only(150.0) decay(0.1) level(0.4) }
+    tone(t, 0.0, 0.06, 180.0, 90.0) { decay(0.02) level(0.3) }
+    if v == 3 { tone(t, 0.01, 0.25, 3200.0, 1800.0) { decay(0.1) level(0.08) } }
+    return finish(t, false, 0.6, 0.45, 0.4)
+}
+
+sfx_machine_death(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.9)
+    tone(t, 0.0, 0.9, 100.0, 35.0) { sweep(0.06) decay(0.3) level(0.9) drive(2.0) rev(0.2) }
+    noise(t, 0.0, 0.8, LP, 3000.0, 300.0) { decay(0.15) level(0.9) rev(0.3) }
+    for _i in 0..6 {
+        resonator(t, rnd(m, 0.1, 0.9), 0.3, rnd(m, 400.0, 1200.0), [1.0, 1.5, 2.3], [0.08, 0.05, 0.03], [1.0, 0.5, 0.3]) { level(0.15) strike(0.003, 0.3) }
+    }
+    noise(t, 0.05, 1.4, HP, 3000.0, 3000.0) { crackle_only(120.0) attack(0.05) decay(0.6) level(0.5) }
+    tone(t, 0.0, 1.2, 120.0, 60.0) { wave(SQUARE) cutoff(2000.0, 2000.0) decay(0.5) tremolo(30.0, 0.6) level(0.1) }
+    return finish(t, false, 0.7, 0.45, 0.72)
+}
+
+sfx_crawler_step(m: *Mixer, v: int) -> *Pcm {
+    t = track_new(m, 0.1)
+    for _i in 0..(2 + v % 2) {
+        metal(t, rnd(m, 0.0, 0.05), 0.01, rnd(m, 1500.0, 2500.0)) { hp(4500.0) decay(0.003) level(0.5) }
+    }
+    resonator(t, 0.0, 0.05, rnd(m, 2700.0, 3300.0), [1.0, 1.4], [0.012, 0.008], [1.0, 0.5]) { level(0.12) }
+    return finish(t, false, 0.6, 0.45, 0.16)
+}
+
+sfx_skitter_step(m: *Mixer, v: int) -> *Pcm {
+    t = track_new(m, 0.06)
+    for _i in 0..(1 + v % 2) {
+        metal(t, rnd(m, 0.0, 0.025), 0.008, rnd(m, 2600.0, 3600.0)) { hp(6500.0) decay(0.002) level(0.5) }
+    }
+    resonator(t, 0.0, 0.03, rnd(m, 4200.0, 5000.0), [1.0, 1.5], [0.006, 0.004], [1.0, 0.4]) { level(0.1) }
+    return finish(t, false, 0.6, 0.45, 0.1)
+}
+
+sfx_pounce(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.55)
+    p = rnd(m, 0.94, 1.06)
+    noise(t, 0.0, 0.35, HP, 2400.0 * p, 2400.0 * p) { attack(0.008) decay(0.1) level(0.6) }
+    noise(t, 0.0, 0.25, BP, 1400.0 * p, 4200.0 * p) { res(0.4) attack(0.01) decay(0.08) level(0.4) }
+    tone(t, 0.0, 0.15, 150.0 * p, 60.0 * p) { sweep(0.02) decay(0.05) level(0.6) drive(1.0) }
+    metal(t, 0.02, 0.04, 1300.0 * p) { hp(3500.0) decay(0.01) level(0.3) }
+    return finish(t, false, 0.6, 0.45, 0.55)
+}
+
+sfx_emerge(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.2)
+    noise(t, 0.0, 0.5, BP, 450.0, 2600.0) { res(0.3) attack(0.01) decay(0.15) level(0.6) rev(0.3) }
+    noise(t, 0.0, 0.2, LP, 350.0, 350.0) { decay(0.06) level(0.4) }
+    blips(m, t, 6, 400.0, 900.0, 0.05, 0.5, 0.03, 2.0, 0.012, 0.12)
+    tone(t, 0.15, 0.8, 380.0, 950.0) { wave(SQUARE) cutoff(2600.0, 2600.0) res(0.3) attack(0.1) release(0.2) tremolo(22.0, 0.3) level(0.12) rev(0.3) }
+    return finish(t, false, 0.7, 0.45, 0.5)
+}
+
+sfx_shield(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.9)
+    f = rnd(m, 520.0, 780.0)
+    resonator(t, 0.0, 0.85, f, [1.0, 1.51, 2.38, 3.2, 4.6], [0.5, 0.35, 0.25, 0.18, 0.12], [1.0, 0.75, 0.5, 0.35, 0.25]) { level(0.45) strike(0.003, 0.5) rev(0.25) }
+    tone(t, 0.01, 0.22, rnd(m, 3200.0, 3800.0), rnd(m, 1500.0, 1900.0)) { decay(0.1) level(0.12) }
+    noise(t, 0.0, 0.2, HP, 4000.0, 4000.0) { crackle_only(300.0) decay(0.05) level(0.4) }
+    return finish(t, false, 0.6, 0.45, 0.55)
+}
+
+sfx_slam(m: *Mixer) -> *Pcm {
+    t = track_new(m, 1.7)
+    tone(t, 0.0, 1.0, 75.0, 28.0) { sweep(0.05) decay(0.35) level(1.0) drive(2.0) rev(0.2) }
+    noise(t, 0.0, 0.6, LP, 1400.0, 200.0) { decay(0.18) level(0.9) rev(0.3) }
+    noise(t, 0.02, 1.2, LP, 2200.0, 2200.0) { crackle_only(90.0) decay(0.4) level(0.5) }
+    resonator(t, 0.0, 1.0, rnd(m, 160.0, 200.0), [1.0, 1.47, 2.2, 3.1], [0.6, 0.4, 0.3, 0.2], [1.0, 0.6, 0.4, 0.3]) { level(0.35) rev(0.4) }
+    return finish(t, false, 0.75, 0.45, 0.78)
+}
+
+sfx_eel_strike(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.75)
+    noise(t, 0.0, 0.3, BP, 400.0, 1600.0) { res(0.3) attack(0.08) release(0.05) level(0.45) }
+    noise(t, 0.12, 0.4, BP, 700.0, 2800.0) { res(0.2) attack(0.005) decay(0.1) level(0.6) }
+    noise(t, 0.12, 0.3, HP, 3500.0, 3500.0) { decay(0.08) level(0.25) }
+    noise(t, 0.2, 0.06, LP, 600.0, 600.0) { decay(0.02) level(0.6) }
+    blips(m, t, 4, 350.0, 800.0, 0.15, 0.5, 0.035, 2.0, 0.014, 0.12)
+    return finish(t, false, 0.6, 0.45, 0.55)
+}
+
+sfx_core_burst(m: *Mixer) -> *Pcm {
+    t = track_new(m, 2.2)
+    tone(t, 0.0, 0.8, 90.0, 32.0) { sweep(0.06) decay(0.28) level(0.9) drive(2.0) rev(0.2) }
+    noise(t, 0.0, 0.5, LP, 3500.0, 400.0) { decay(0.12) level(0.9) rev(0.3) }
+    noise(t, 0.05, 1.9, BP, 2600.0, 1500.0) { res(0.2) attack(0.02) decay(0.7) level(0.45) stereo() rev(0.3) }
+    noise(t, 0.0, 1.2, HP, 3000.0, 3000.0) { crackle_only(140.0) decay(0.4) level(0.5) stereo() }
+    resonator(t, 0.0, 1.0, rnd(m, 300.0, 420.0), [1.0, 1.5, 2.31, 3.4], [0.5, 0.35, 0.25, 0.15], [1.0, 0.6, 0.4, 0.3]) { level(0.3) rev(0.4) }
+    return finish(t, true, 0.75, 0.45, 0.72)
+}
+
+sfx_rig_down(m: *Mixer) -> *Pcm {
+    t = track_new(m, 5.2)
+    for at in [0.0, 0.35, 0.8] {
+        tone(t, at, 1.0, rnd(m, 80.0, 110.0), 30.0) { sweep(0.06) decay(0.3) level(0.85) drive(2.0) rev(0.3) }
+        noise(t, at, 0.7, LP, 3000.0, 300.0) { decay(0.15) level(0.8) stereo() rev(0.3) }
+    }
+    for _i in 0..10 {
+        resonator(t, rnd(m, 0.3, 2.4), 0.6, rnd(m, 200.0, 900.0), [1.0, 1.5, 2.3], [0.25, 0.15, 0.1], [1.0, 0.5, 0.3]) {
+            level(0.18) strike(0.003, 0.4) pan(rnd(t.m, -0.8, 0.8)) rev(0.3)
+        }
+    }
+    tone(t, 0.4, 3.4, 220.0, 28.0) { wave(SAW) cutoff(2200.0, 140.0) res(0.5) attack(0.05) release(0.5) level(0.4) rev(0.4) }
+    tone(t, 0.4, 3.0, 50.0, 50.0) { attack(0.05) decay(1.2) level(0.3) }
+    noise(t, 0.3, 2.0, HP, 3000.0, 3000.0) { crackle_only(60.0) decay(0.7) level(0.4) stereo() }
+    resonator(t, 3.6, 1.6, 95.0, [1.0, 1.52, 2.47, 3.33], [1.2, 0.8, 0.5, 0.3], [1.0, 0.7, 0.5, 0.35]) { level(0.5) strike(0.003, 0.6) rev(0.6) }
+    tone(t, 3.6, 1.0, 70.0, 30.0) { sweep(0.06) decay(0.35) level(0.6) rev(0.3) }
+    return finish(t, true, 0.88, 0.45, 0.8)
+}
+
+sfx_beam_cut(m: *Mixer) -> *Pcm {
+    t = track_new(m, 0.6)
+    noise(t, 0.0, 0.45, HP, 3500.0, 1800.0) { attack(0.003) decay(0.12) level(0.7) }
+    tone(t, 0.0, 0.18, 2800.0, 700.0) { sweep(0.025) fm(3.1, 3.0, 0.04) decay(0.06) level(0.55) }
+    noise(t, 0.0, 0.3, HP, 4500.0, 4500.0) { crackle_only(500.0) decay(0.08) level(0.6) }
+    tone(t, 0.0, 0.12, 140.0, 70.0) { sweep(0.02) decay(0.04) level(0.4) }
+    return finish(t, false, 0.6, 0.45, 0.62)
+}
+
+// ------------------------------------------------------------ loops: ambience, underwater, the rig
+
+// A seamless loop: the first FADE seconds cross-faded with the tail past N,
+// then scaled to RMS. Stereo int16.
+fold(t: *Track, seconds: float, fade: float, rms: float) -> *Pcm {
+    n = sec(seconds)
+    f = sec(fade)
+    p = heap.new(Pcm)
+    p.frames = n
+    p.channels = 2
+    p.data = malloc((n * 4) as long)
+    l = make([]float, n)
+    r = make([]float, n)
+    for i in 0..n {
+        l[i] = t.l[i]
+        r[i] = t.r[i]
+        if i < f && i + n < t.n {
+            w = (i as float) / (f as float)
+            l[i] = math.sqrt(w) * t.l[i] + math.sqrt(1.0 - w) * t.l[i + n]
+            r[i] = math.sqrt(w) * t.r[i] + math.sqrt(1.0 - w) * t.r[i + n]
+        }
+    }
+    sum = 0.0
+    for i in 0..n { sum = sum + l[i] * l[i] + r[i] * r[i] }
+    now = math.sqrt(sum / ((2 * n) as float))
+    scale = if now > 0.0 { rms / now } else { 0.0 }
+    for i in 0..n {
+        mem.set_int16(p.data, i * 4, pcm16(l[i] * scale))
+        mem.set_int16(p.data, i * 4 + 2, pcm16(r[i] * scale))
+    }
+    heap.free(t)
+    return p
+}
+
+drips(m: *Mixer, t: *Track, n: float, count: int, g: float) {
+    for _i in 0..count {
+        f = rnd(m, 1100.0, 1900.0)
+        tone(t, rnd(m, 0.0, n - 0.2), 0.07, f, 0.62 * f) { sweep(0.012) decay(0.022) level(rnd(t.m, 0.5 * g, g)) pan(rnd(t.m, -0.8, 0.8)) rev(1.0) }
+    }
+}
+
+groan(m: *Mixer, t: *Track, start: float, g: float, f: float) {
+    tone(t, start, rnd(m, 2.2, 3.2), f, f * rnd(m, 0.85, 0.95)) {
+        wave(SAW) cutoff(rnd(t.m, 220.0, 300.0), rnd(t.m, 600.0, 900.0)) res(0.85) attack(1.0) release(1.1) vibrato(0.7, 0.02) level(g) pan(rnd(t.m, -0.7, 0.7)) rev(0.9)
+    }
+}
+
+// The bed under each sector theme: 10 s, looped.
+bed(m: *Mixer, theme: int) -> *Pcm {
+    m.rng = (500 + theme) as long
+    n = 10.0
+    t = track_new(m, 11.0)
+    d = 11.0
+    if theme == 0 || theme == 4 {
+        noise(t, 0.0, d, BP, 3200.0, 3200.0) { res(0.1) am(0.4, 0.4) level(0.09) stereo() }
+        noise(t, 0.0, d, BP, 4500.0, 4500.0) { crackle_only(300.0) level(0.06) stereo() }
+        noise(t, 0.0, d, LP, 120.0, 120.0) { brown() am(0.3, 0.7) level(0.45) stereo() }
+        tone(t, 0.0, d, 50.0, 50.0) { level(0.012) }
+        drips(m, t, n, 8, 0.09)
+        groan(m, t, 4.0, 0.06, rnd(m, 38.0, 52.0))
+    } else if theme == 1 {
+        noise(t, 0.0, d, BP, 700.0, 700.0) { res(0.3) am(6.0, 0.6) level(0.12) rev(0.2) stereo() }
+        for _i in 0..40 {
+            f = rnd(m, 400.0, 900.0)
+            tone(t, rnd(m, 0.0, n - 0.1), 0.025, f, 2.0 * f) { decay(0.01) level(rnd(t.m, 0.02, 0.04)) pan(rnd(t.m, -0.6, 0.6)) rev(0.5) }
+        }
+        tone(t, 0.0, d, 60.0, 60.0) { level(0.035) tremolo(0.5, 0.3) }
+        tone(t, 0.0, d, 120.0, 120.0) { wave(SAW) cutoff(400.0, 400.0) level(0.025) tremolo(0.3, 0.4) }
+        noise(t, 0.0, d, LP, 900.0, 900.0) { am(0.3, 0.5) level(0.05) stereo() }
+        drips(m, t, n, 12, 0.1)
+    } else if theme == 2 {
+        tone(t, 0.0, d, 50.0, 50.0) { wave(SQUARE) cutoff(2000.0, 2000.0) res(0.2) tremolo(0.2, 0.3) level(0.025) }
+        tone(t, 0.0, d, 100.0, 100.0) { level(0.04) }
+        tone(t, 0.0, d, 200.0, 200.0) { level(0.015) tremolo(0.7, 0.5) }
+        for _i in 0..4 {
+            noise(t, rnd(m, 0.0, n - 1.0), rnd(m, 0.3, 0.9), HP, 3000.0, 3000.0) { crackle_only(40.0) level(0.25) pan(rnd(t.m, -0.6, 0.6)) rev(0.3) }
+        }
+        noise(t, 0.0, d, LP, 110.0, 110.0) { brown() am(0.3, 0.6) level(0.35) stereo() }
+        groan(m, t, 2.0, 0.05, rnd(m, 38.0, 52.0))
+        drips(m, t, n, 4, 0.09)
+    } else if theme == 5 {
+        noise(t, 0.0, d, BP, 480.0, 480.0) { res(0.3) am(0.25, 0.85) level(0.16) rev(0.4) stereo() }
+        noise(t, 0.0, d, LP, 150.0, 150.0) { brown() am(0.2, 0.7) level(0.4) stereo() }
+        drips(m, t, n, 16, 0.11)
+        for at in [2.5, 7.2] {
+            resonator(t, at, 2.5, rnd(m, 70.0, 95.0), [1.0, 1.52, 2.47, 3.3], [1.6, 1.1, 0.8, 0.5], [1.0, 0.6, 0.4, 0.3]) { level(0.12) strike(0.003, 0.3) rev(1.0) pan(rnd(t.m, -0.7, 0.7)) }
+        }
+        groan(m, t, 4.5, 0.05, 36.0)
+    } else if theme == 6 {
+        noise(t, 0.0, d, BP, 600.0, 600.0) { res(0.65) am(0.35, 0.85) wander(1.5) level(0.16) stereo() }
+        noise(t, 0.0, d, BP, 3200.0, 3200.0) { res(0.1) am(0.6, 0.35) level(0.12) stereo() }
+        noise(t, 0.0, d, BP, 5500.0, 5500.0) { crackle_only(900.0) level(0.08) stereo() }
+        noise(t, 0.0, d, LP, 320.0, 320.0) { brown() am(0.12, 0.9) level(0.55) stereo() }
+        noise(t, 0.0, d, LP, 90.0, 90.0) { brown() am(0.2, 0.6) level(0.35) stereo() }
+    } else if theme == 7 {
+        tone(t, 0.0, d, 60.0, 60.0) { level(0.03) tremolo(0.5, 0.2) }
+        tone(t, 0.0, d, 120.0, 120.0) { wave(SAW) cutoff(500.0, 500.0) level(0.025) }
+        tone(t, 0.0, d, 180.0, 180.0) { level(0.012) tremolo(0.3, 0.5) }
+        noise(t, 0.0, d, BP, 900.0, 900.0) { res(0.2) am(40.0, 0.15) level(0.09) rev(0.2) stereo() }
+        noise(t, 0.0, d, HP, 4000.0, 4000.0) { am(0.4, 0.3) level(0.025) stereo() }
+        tone(t, 0.0, d, 100.0, 100.0) { wave(SQUARE) cutoff(2400.0, 2400.0) res(0.2) tremolo(0.7, 0.6) level(0.014) }
+        for _i in 0..12 {
+            metal(t, rnd(m, 0.0, n - 0.1), 0.02, rnd(m, 1500.0, 2600.0)) { hp(3500.0) decay(0.004) level(rnd(t.m, 0.08, 0.18)) pan(rnd(t.m, -0.8, 0.8)) rev(0.4) }
+        }
+        for _i in 0..3 {
+            noise(t, rnd(m, 0.0, n - 1.0), rnd(m, 0.2, 0.6), HP, 3000.0, 3000.0) { crackle_only(30.0) level(0.2) pan(rnd(t.m, -0.6, 0.6)) }
+        }
+    } else {
+        noise(t, 0.0, d, BP, 520.0, 520.0) { res(0.6) am(0.25, 0.8) wander(1.2) level(0.12) stereo() }
+        noise(t, 0.0, d, BP, 5000.0, 5000.0) { crackle_only(500.0) level(0.07) stereo() }
+        noise(t, 0.0, d, BP, 2800.0, 2800.0) { res(0.1) am(0.5, 0.4) level(0.08) stereo() }
+        noise(t, 0.0, d, LP, 130.0, 130.0) { brown() am(0.2, 0.7) level(0.5) stereo() }
+        tone(t, 0.0, d, 40.0, 40.0) { level(0.03) }
+        groan(m, t, 1.0, 0.06, rnd(m, 38.0, 52.0))
+        groan(m, t, 6.0, 0.04, rnd(m, 38.0, 52.0))
+    }
+    freeverb(t, 0.9, 0.5, 0.8, 0.02, 2)
+    return fold(t, n, 1.0, 0.03)
+}
+
+underwater_bed(m: *Mixer) -> *Pcm {
+    m.rng = 909
+    n = 6.0
+    t = track_new(m, 6.5)
+    noise(t, 0.0, 6.5, LP, 180.0, 180.0) { brown() am(0.5, 0.5) level(0.7) stereo() }
+    noise(t, 0.0, 6.5, BP, 420.0, 420.0) { res(0.3) am(2.0, 0.6) level(0.05) stereo() }
+    for beat in 0..8 {
+        at = (beat as float) * n / 7.0
+        tone(t, at, 0.16, 70.0, 42.0) { sweep(0.03) decay(0.06) level(0.75) }
+        tone(t, at + 0.28, 0.14, 62.0, 40.0) { sweep(0.03) decay(0.05) level(0.45) }
+    }
+    for _i in 0..28 {
+        f = rnd(m, 250.0, 700.0)
+        tone(t, rnd(m, 0.0, n - 0.1), rnd(m, 0.03, 0.07), f, f * rnd(m, 1.6, 2.4)) { decay(0.02) level(rnd(t.m, 0.04, 0.12)) pan(rnd(t.m, -0.7, 0.7)) rev(0.5) }
+    }
+    freeverb(t, 0.7, 0.8, 0.6, 0.02, 2)
+    return fold(t, n, 0.5, 0.08)
+}
+
+rig_loop(m: *Mixer, which: int) -> *Pcm {
+    m.rng = 77
+    n = if which == 0 { 2.0 } else if which == 1 { 1.0 } else { 3.0 }
+    t = track_new(m, n + 0.25)
+    d = n + 0.25
+    if which == 0 {
+        tone(t, 0.0, d, 45.0, 45.0) { wave(SAW) cutoff(320.0, 320.0) res(0.4) level(0.5) tremolo(2.0, 0.3) }
+        tone(t, 0.0, d, 90.0, 90.0) { level(0.3) }
+        tone(t, 0.0, d, 135.0, 135.0) { wave(SQUARE) cutoff(900.0, 900.0) level(0.06) tremolo(4.0, 0.5) }
+    } else if which == 1 {
+        tone(t, 0.0, d, 880.0, 880.0) { wave(SAW) cutoff(4200.0, 4200.0) res(0.3) level(0.3) vibrato(9.0, 0.006) }
+        tone(t, 0.0, d, 1760.0, 1760.0) { level(0.15) tremolo(12.0, 0.4) }
+        noise(t, 0.0, d, HP, 5000.0, 5000.0) { level(0.05) }
+    } else {
+        noise(t, 0.0, d, LP, 700.0, 700.0) { level(0.6) brown() wander(0.3) am(3.0, 0.2) }
+        noise(t, 0.0, d, BP, 2400.0, 2400.0) { level(0.25) am(7.0, 0.4) }
+        noise(t, 0.0, d, HP, 6000.0, 6000.0) { level(0.06) }
+    }
+    return fold(t, n, 0.25, 0.25)
+}
+
+// ------------------------------------------------------------ music
+
+// A 16-bit stereo 48 kHz WAV, padded or cut to FRAMES; null when missing.
+load_wav(path: string, frames: int) -> *Pcm {
+    data, err = fs.read_bytes(path)
+    if err != "" || data.len < 44 { return null }
+    i = 12
+    while i + 8 <= data.len {
+        id = "${data[i] as int}"
+        size = data[i + 4] | (data[i + 5] << 8) | (data[i + 6] << 16) | (data[i + 7] << 24)
+        if data[i] == 100 && data[i + 1] == 97 && data[i + 2] == 116 && data[i + 3] == 97 {
+            have = math.min_int(size, data.len - i - 8) / 4
+            n = frames
+            if n <= 0 { n = have }
+            p = heap.new(Pcm)
+            p.frames = n
+            p.channels = 2
+            p.data = calloc((n * 4) as long, 1)
+            src = (data as ptr) + ((i + 8) as long)
+            _c = mem.copy(p.data, src, (math.min_int(n, have) * 4) as long)
+            _id = id
+            return p
+        }
+        i = i + 8 + size + (size % 2)
+    }
+    return null
+}
+
+music_set(prefix: string, bpm_bar: int, bars: int, boss: bool) -> *MusicSet {
+    s = heap.new(MusicSet)
+    s.prefix = prefix
+    s.bar = bpm_bar
+    s.bars = bars
+    s.has_boss = boss
+    return s
+}
+
+load_set(m: *Mixer, s: *MusicSet) {
+    if s.loaded { return }
+    frames = s.bar * s.bars
+    s.exploration = load_wav("${m.music_dir}/${s.prefix}-exploration.wav", frames) as ptr
+    s.tension = load_wav("${m.music_dir}/${s.prefix}-tension.wav", frames) as ptr
+    s.combat = load_wav("${m.music_dir}/${s.prefix}-combat.wav", frames) as ptr
+    if s.has_boss { s.boss = load_wav("${m.music_dir}/${s.prefix}-boss.wav", frames) as ptr }
+    s.loaded = true
+}
+
+// ------------------------------------------------------------ the mixer
+
+effect_def(m: *Mixer, which: Sfx, variants: int, priority: int, gain: float, pitch: float, jitter: float, warning: bool) {
+    e = heap.new(Effect)
+    for v in 0..variants { e.variants.push(recipe(m, which, v) as ptr) }
+    e.priority = priority
+    e.gain = gain
+    e.pitch = pitch
+    e.jitter = jitter
+    e.warning = warning
+    m.effects[which as int] = e as ptr
+}
+
+// Everything rendered: the effects, the beds, the loops. MUSIC_DIR holds the
+// score's WAVs ("" for none).
+mixer_new(music_dir: string) -> *Mixer {
+    m = heap.new(Mixer)
+    m.music_dir = music_dir
+    m.effects = make([]ptr, SFX_COUNT)
+    m.voices = make([]Voice, VOICES)
+    m.duck = 1.0
+    m.music_volume = 1.0
+    m.effects_volume = 1.0
+    m.theme = -1
+    m.old_theme = -1
+    m.bed_mix = 1.0
+    m.set_index = -1
+    effect_def(m, Sfx.Shot, 3, 2, 0.95, 0.03, 0.12, false)
+    effect_def(m, Sfx.Carbine, 3, 2, 0.9, 0.03, 0.12, false)
+    effect_def(m, Sfx.Scatter, 2, 2, 1.0, 0.02, 0.12, false)
+    effect_def(m, Sfx.Harpoon, 3, 2, 0.95, 0.03, 0.12, false)
+    effect_def(m, Sfx.Reload, 2, 2, 0.85, 0.015, 0.12, false)
+    effect_def(m, Sfx.DryFire, 3, 2, 0.8, 0.03, 0.12, false)
+    effect_def(m, Sfx.Switch, 2, 2, 0.8, 0.02, 0.12, false)
+    effect_def(m, Sfx.Damage, 3, 2, 1.0, 0.03, 0.12, false)
+    effect_def(m, Sfx.FootConcrete, 4, 0, 0.75, 0.05, 0.25, false)
+    effect_def(m, Sfx.FootMetal, 4, 0, 0.7, 0.05, 0.25, false)
+    effect_def(m, Sfx.FootWater, 3, 0, 0.8, 0.06, 0.25, false)
+    effect_def(m, Sfx.FootWade, 4, 0, 0.8, 0.06, 0.25, false)
+    effect_def(m, Sfx.Jump, 2, 1, 0.7, 0.03, 0.12, false)
+    effect_def(m, Sfx.Land, 2, 1, 0.85, 0.03, 0.12, false)
+    effect_def(m, Sfx.Gate, 1, 2, 1.0, 0.0, 0.12, false)
+    effect_def(m, Sfx.Breaker, 1, 2, 1.0, 0.02, 0.12, false)
+    effect_def(m, Sfx.Surge, 3, 1, 0.8, 0.05, 0.15, false)
+    effect_def(m, Sfx.Drain, 1, 2, 0.9, 0.0, 0.12, false)
+    effect_def(m, Sfx.Flood, 1, 2, 0.9, 0.0, 0.12, false)
+    effect_def(m, Sfx.Checkpoint, 1, 2, 0.8, 0.0, 0.0, false)
+    effect_def(m, Sfx.Thunder, 2, 1, 0.75, 0.06, 0.12, false)
+    effect_def(m, Sfx.UiSelect, 1, 3, 0.8, 0.0, 0.0, false)
+    effect_def(m, Sfx.UiMove, 1, 3, 0.7, 0.01, 0.0, false)
+    effect_def(m, Sfx.Warning, 3, 3, 1.1, 0.02, 0.05, true)
+    effect_def(m, Sfx.SentinelWarning, 2, 3, 1.1, 0.01, 0.05, true)
+    effect_def(m, Sfx.DroneWarning, 2, 3, 1.05, 0.02, 0.05, true)
+    effect_def(m, Sfx.SentinelFire, 2, 2, 1.0, 0.03, 0.12, false)
+    effect_def(m, Sfx.DroneFire, 3, 2, 0.85, 0.05, 0.12, false)
+    effect_def(m, Sfx.Hit, 4, 2, 0.9, 0.05, 0.12, false)
+    effect_def(m, Sfx.Crit, 3, 2, 0.85, 0.04, 0.12, false)
+    effect_def(m, Sfx.Impact, 4, 1, 0.8, 0.06, 0.12, false)
+    effect_def(m, Sfx.MachineDeath, 2, 2, 1.0, 0.04, 0.12, false)
+    effect_def(m, Sfx.CrawlerStep, 4, 0, 0.8, 0.08, 0.25, false)
+    effect_def(m, Sfx.SkitterStep, 4, 0, 0.55, 0.1, 0.3, false)
+    effect_def(m, Sfx.Pounce, 3, 2, 1.0, 0.04, 0.12, false)
+    effect_def(m, Sfx.Emerge, 2, 2, 0.95, 0.05, 0.12, false)
+    effect_def(m, Sfx.Pickup, 1, 2, 0.8, 0.0, 0.0, false)
+    effect_def(m, Sfx.Hatch, 1, 2, 1.0, 0.0, 0.12, false)
+    effect_def(m, Sfx.FloodAlarm, 1, 3, 0.9, 0.0, 0.0, false)
+    effect_def(m, Sfx.Shield, 3, 2, 0.85, 0.05, 0.12, false)
+    effect_def(m, Sfx.Slam, 2, 2, 1.0, 0.04, 0.12, false)
+    effect_def(m, Sfx.EelStrike, 3, 2, 0.95, 0.05, 0.12, false)
+    effect_def(m, Sfx.WaveWarning, 1, 3, 1.0, 0.0, 0.0, false)
+    effect_def(m, Sfx.Wave, 2, 2, 1.0, 0.04, 0.12, false)
+    effect_def(m, Sfx.WaveHit, 2, 2, 1.0, 0.04, 0.12, false)
+    effect_def(m, Sfx.CoreBurst, 2, 2, 1.0, 0.04, 0.12, false)
+    effect_def(m, Sfx.RigDown, 1, 3, 1.0, 0.0, 0.0, false)
+    effect_def(m, Sfx.BeamCut, 3, 3, 1.0, 0.04, 0.08, false)
+    for th in 0..8 { m.beds.push(bed(m, th) as ptr) }
+    m.underwater = underwater_bed(m) as ptr
+    m.rig_hum = rig_loop(m, 0) as ptr
+    m.rig_beam = rig_loop(m, 1) as ptr
+    m.roar = rig_loop(m, 2) as ptr
+    m.sets.push(music_set("mission", 128000, 16, false) as ptr)
+    m.sets.push(music_set("tidal", 160000, 8, false) as ptr)
+    m.sets.push(music_set("storm", 96000, 12, false) as ptr)
+    m.sets.push(music_set("core", 115200, 8, true) as ptr)
+    if music_dir != "" {
+        m.title = load_wav("${music_dir}/title.wav", 0) as ptr
+        m.victory = load_wav("${music_dir}/victory.wav", 0) as ptr
+        m.defeat = load_wav("${music_dir}/defeat.wav", 0) as ptr
+        m.credits = load_wav("${music_dir}/credits.wav", 0) as ptr
+    }
+    m.out = malloc((BLOCK * 2 * 4) as long)
+    m.rng = 4242
+    return m
+}
+
+sfx_count(m: *Mixer) -> int {
+    n = 0
+    for e in m.effects {
+        if e != null { n = n + (e as *Effect).variants.len }
+    }
+    return n
+}
+
+sfx_frames(m: *Mixer, which: Sfx) -> int {
+    e = m.effects[which as int] as *Effect
+    return (e.variants[0] as *Pcm).frames
+}
+
+// The sound device, through a std.audio stream. False when there is none
+// (the game runs silent).
+open_device(m: *Mixer) -> bool {
+    if !audio.open() { return false }
+    s, err = audio.stream_open(RATE, 2, audio.FORMAT_F32, BLOCK * 16)
+    if err != "" || s == null { return false }
+    m.stream = s
+    _p = audio.play(s)
+    return true
+}
+
+set_volumes(m: *Mixer, music: float, effects: float) {
+    m.music_volume = music
+    m.effects_volume = effects
+}
+
+set_paused(m: *Mixer, on: bool) { m.paused = on }
+
+set_cue(m: *Mixer, c: Cue) { m.wanted = c }
+
+// The listener's left and right gains for a sound at SX SZ: constant-power
+// pan across the listener's right, falling off with distance, a little
+// quieter behind.
+positional_gains(lx: float, lz: float, yaw: float, sx: float, sz: float) -> (float, float, float) {
+    dx = sx - lx
+    dz = sz - lz
+    d = math.sqrt(dx * dx + dz * dz)
+    right = dx * math.cos(yaw) + dz * math.sin(yaw)
+    front = dx * math.sin(yaw) - dz * math.cos(yaw)
+    p = 0.0
+    if d >= 0.05 { p = 0.85 * math.max_float(-1.0, math.min_float(1.0, right / d)) }
+    behind = 1.0
+    if front < 0.0 && d > 0.05 { behind = 1.0 + 0.2 * front / d }
+    gain = behind / (1.0 + 0.16 * d)
+    angle = (p + 1.0) * 3.14159265 / 4.0
+    return gain * 1.41421356 * math.cos(angle), gain * 1.41421356 * math.sin(angle), d
+}
+
+// Play an effect, centred or at X Z.
+play(m: *Mixer, which: Sfx, placed: bool, x: float, z: float) {
+    e = m.effects[which as int] as *Effect
+    if e == null || e.variants.len == 0 { return }
+    pick = math.min_int(e.variants.len - 1, (rnd(m, 0.0, e.variants.len as float)) as int)
+    slot = -1
+    for i in 0..VOICES {
+        if !m.voices[i].active {
+            slot = i
+            break
+        }
+    }
+    if slot < 0 {
+        best = -1
+        for i in 0..VOICES {
+            vc = m.voices[i]
+            if vc.priority <= e.priority {
+                if best < 0 || vc.priority < m.voices[best].priority ||
+                   (vc.priority == m.voices[best].priority && vc.pos > m.voices[best].pos) {
+                    best = i
+                }
+            }
+        }
+        if best < 0 { return }
+        slot = best
+    }
+    g = e.gain * (1.0 - rnd(m, 0.0, e.jitter))
+    m.voices[slot] = Voice { active: true, pcm: e.variants[pick], pos: 0.0, rate: 1.0 + rnd(m, -e.pitch, e.pitch),
+                             gain: g, left: g, right: g, positional: placed, x: x, z: z, lowpass: 1.0,
+                             priority: e.priority, warning: e.warning }
+    if which == Sfx.Warning { m.heard_warning = true }
+    if which == Sfx.SentinelWarning { m.heard_sentinel = true }
+}
+
+// The frame's game events as sounds.
+queue_events(m: *Mixer, g: *Game) {
+    hatch = game.has_event(g, Ev.Hatch)
+    for ev in g.events {
+        which = -1
+        match ev.kind {
+            Shot -> { which = Sfx.Shot as int }
+            CarbineShot -> { which = Sfx.Carbine as int }
+            ScatterShot -> { which = Sfx.Scatter as int }
+            HarpoonShot -> { which = Sfx.Harpoon as int }
+            Reload -> { which = Sfx.Reload as int }
+            DryFire -> { which = Sfx.DryFire as int }
+            Switch -> { which = Sfx.Switch as int }
+            Damage -> { which = Sfx.Damage as int }
+            Footstep -> {
+                th = game.current_sector(g).theme
+                which = if th == 1 || th == 2 { Sfx.FootMetal as int } else { Sfx.FootConcrete as int }
+            }
+            FootstepWater -> { which = if g.flood > 0.3 { Sfx.FootWade as int } else { Sfx.FootWater as int } }
+            Jump -> { which = Sfx.Jump as int }
+            Land -> { which = Sfx.Land as int }
+            Gate -> { if !hatch { which = Sfx.Gate as int } }
+            Breaker -> { which = Sfx.Breaker as int }
+            Surge -> { which = Sfx.Surge as int }
+            Drain -> { which = Sfx.Drain as int }
+            Flood -> { which = Sfx.Flood as int }
+            Checkpoint -> { which = Sfx.Checkpoint as int }
+            Warning -> { which = Sfx.Warning as int }
+            SentinelWarning -> {
+                which = Sfx.SentinelWarning as int
+                for mc in g.machines {
+                    if mc.kind == MachineKind.Drone && (mc.x - ev.x) * (mc.x - ev.x) + (mc.z - ev.z) * (mc.z - ev.z) < 4.0 {
+                        which = Sfx.DroneWarning as int
+                    }
+                }
+            }
+            SentinelFire -> { which = Sfx.SentinelFire as int }
+            DroneFire -> { which = Sfx.DroneFire as int }
+            Hit -> { which = Sfx.Hit as int }
+            Crit -> { which = Sfx.Crit as int }
+            Impact -> { which = Sfx.Impact as int }
+            MachineDeath -> { which = Sfx.MachineDeath as int }
+            CrawlerStep -> { which = Sfx.CrawlerStep as int }
+            SkitterStep -> { which = Sfx.SkitterStep as int }
+            Pounce -> { which = Sfx.Pounce as int }
+            Emerge -> { which = Sfx.Emerge as int }
+            Pickup -> { which = Sfx.Pickup as int }
+            Hatch -> { which = Sfx.Hatch as int }
+            FloodAlarm -> { which = Sfx.FloodAlarm as int }
+            Shield -> { which = Sfx.Shield as int }
+            Slam -> { which = Sfx.Slam as int }
+            EelStrike -> { which = Sfx.EelStrike as int }
+            WaveWarning -> { which = Sfx.WaveWarning as int }
+            Wave -> { which = Sfx.Wave as int }
+            WaveHit -> { which = Sfx.WaveHit as int }
+            CoreBurst -> { which = Sfx.CoreBurst as int }
+            RigDown -> { which = Sfx.RigDown as int }
+            BeamCut -> { which = Sfx.BeamCut as int }
+            Victory -> { m.wanted = Cue.Victory }
+            Defeat -> { m.wanted = Cue.Defeat }
+            _ -> {}
+        }
+        if which >= 0 { play(m, which as Sfx, ev.placed, ev.x, ev.z) }
+    }
+}
+
+start_main(m: *Mixer, p: @keep ptr, loops: bool, gain: float, fade_in: float, fade_out: float) {
+    if m.song != null {
+        m.fade = m.song
+        m.fade_pos = m.song_pos
+        m.fade_gain = m.song_gain
+        m.fade_step = -1.0 / math.max_float(0.001, fade_out * (RATE as float))
+    }
+    m.song = p
+    m.song_pos = 0
+    m.song_gain = gain
+    m.song_step = if fade_in > 0.0 { 1.0 / (fade_in * (RATE as float)) } else { 0.0 }
+    m.song_loops = loops
+}
+
+// Move to the cue asked for, by the Lisp's rules.
+transition(m: *Mixer, g: *Game) {
+    want = m.wanted
+    if want == Cue.Mission && g.status == Status.Won { want = Cue.Victory }
+    if want == Cue.Mission && g.status == Status.Lost { want = Cue.Defeat }
+    if want == Cue.Victory && g.mission == 3 && m.credits != null { want = Cue.Credits }
+    if want == Cue.Paused || want == m.cue { return }
+    old = m.cue
+    m.cue = want
+    if want == Cue.Mission {
+        start_main(m, null, false, 0.0, 0.3, 0.5)
+        m.song_gain = 0.0
+        m.cursor = 0
+        m.tension = 0.0
+        m.combat = 0.0
+        m.bar_intensity = 0
+        m.peak = 0
+    } else if want == Cue.Title {
+        if old != Cue.Victory && old != Cue.Credits { start_main(m, m.title, true, 0.0, 1.5, 1.0) }
+    } else if want == Cue.Victory {
+        start_main(m, m.victory, false, 1.0, 0.0, 0.3)
+    } else if want == Cue.Credits {
+        start_main(m, m.credits, false, 1.0, 0.0, 0.3)
+    } else if want == Cue.Defeat {
+        start_main(m, m.defeat, false, 1.0, 0.0, 0.3)
+    }
+}
+
+pcm_at(p: ptr, frame: int, ch: int) -> float {
+    if p == null { return 0.0 }
+    pc = p as *Pcm
+    if frame < 0 || frame >= pc.frames { return 0.0 }
+    return sample(pc, frame, ch)
+}
+
+// One block of BLOCK frames, interleaved float32 into M.out, from the game
+// G the listener stands in.
+mix_block(m: *Mixer, g: *Game) {
+    transition(m, g)
+    s = game.current_sector(g)
+    // The mission's music set, and the boss stem in the core's last chamber.
+    if m.cue == Cue.Mission && m.set_index != g.mission {
+        m.set_index = g.mission
+        load_set(m, m.sets[g.mission] as *MusicSet)
+        m.cursor = 0
+        m.boss_on = false
+    }
+    set = m.sets[math.max_int(0, m.set_index)] as *MusicSet
+    boss_wanted = set.has_boss && g.status == Status.Playing && g.sector_index == 4
+    m.peak = math.max_int(m.peak, g.intensity)
+    // The bed: cross-fade into the sector's theme.
+    if s.theme != m.theme {
+        m.old_theme = m.theme
+        m.theme = s.theme
+        m.bed_mix = if m.old_theme < 0 { 1.0 } else { 0.0 }
+    }
+    bed_target = if m.cue == Cue.Mission || m.cue == Cue.Paused { 1.0 } else if m.cue == Cue.Victory || m.cue == Cue.Defeat { 0.35 } else { 0.0 }
+    bed_gain0 = m.bed_gain
+    m.bed_gain = m.bed_gain + (bed_target - m.bed_gain) * math.min_float(1.0, (BLOCK as float) / (1.5 * (RATE as float)))
+    // Voices against the listener.
+    for i in 0..VOICES {
+        vc = &m.voices[i]
+        if vc.active && vc.positional {
+            l, r, d = positional_gains(g.x, g.z, g.yaw, vc.x, vc.z)
+            vc.left = vc.gain * l
+            vc.right = vc.gain * r
+            vc.lowpass = math.max_float(0.25, math.min_float(1.0, 1.0 - 0.03 * d))
+        }
+    }
+    // The rig: its hum, and its beam whining as it comes round.
+    rig_target = 0.0
+    beam = 0.06
+    rl = 0.0
+    rr = 0.0
+    for mc in g.machines {
+        if mc.kind == MachineKind.Rig && mc.health > 0 {
+            rig_target = 1.0
+            rl, rr, _d = positional_gains(g.x, g.z, g.yaw, mc.x, mc.z)
+            bearing = math.atan2(g.x - mc.x, mc.z - g.z)
+            near = 0.0
+            for a in game.rig_beam_angles(&mc) {
+                dd = a - bearing
+                dd = dd - TAU * math.floor((dd + 3.14159265) / TAU)
+                near = math.max_float(near, math.exp(-(dd / 0.45) * (dd / 0.45)))
+            }
+            beam = 0.06 + 0.94 * near
+        }
+    }
+    roar_target = 0.0
+    rx = 0.0
+    rz = 0.0
+    if world.has_set_piece(s, SetPieceKind.BurstMain) {
+        bp = world.set_piece(s, SetPieceKind.BurstMain)
+        roar_target = game.burst_flow(g)
+        rx = bp.x
+        rz = bp.z
+    }
+    m.roar_level = m.roar_level + 0.02 * (roar_target - m.roar_level)
+    if m.roar_level < 0.001 { m.roar_level = 0.0 }
+    ol, or_, _od = positional_gains(g.x, g.z, g.yaw, rx, rz)
+    rig0 = m.rig_level
+    beam0 = m.rig_beam_level
+    m.rig_level = rig_target
+    m.rig_beam_level = beam
+    // Ducking under warnings.
+    warn = false
+    for vc in m.voices {
+        if vc.active && vc.warning { warn = true }
+    }
+    duck0 = m.duck
+    tau = if warn { 0.03 } else { 0.4 }
+    m.duck = duck0 + ((if warn { 0.56 } else { 1.0 }) - duck0) * math.min_float(1.0, (BLOCK as float) / (tau * (RATE as float)))
+    head_under = m.cue == Cue.Mission && !m.paused && game.head_under(g)
+    heart = 0.7 + 0.06 * math.min_float(10.0, g.drowning)
+    bar = set.bar
+    loop_len = set.bar * set.bars
+    under_target = if head_under { 1.0 } else { 0.0 }
+    under_k = 1.0 / ((if head_under { 0.08 } else { 0.35 }) * (RATE as float))
+    pause_target = if m.paused && (m.cue == Cue.Mission || m.cue == Cue.Title) { 1.0 } else { 0.0 }
+    for f in 0..BLOCK {
+        k = (f as float) / (BLOCK as float)
+        // Music.
+        mus_l = 0.0
+        mus_r = 0.0
+        if m.cue == Cue.Mission && set.exploration != null {
+            if m.cursor % bar == 0 {
+                m.boss_on = boss_wanted
+                m.bar_intensity = if m.boss_on { 2 } else { math.max_int(0, math.min_int(2, m.peak)) }
+                m.peak = g.intensity
+            }
+            tt = if m.bar_intensity >= 1 { 1.0 } else { 0.0 }
+            ct = if m.bar_intensity >= 2 { 1.0 } else { 0.0 }
+            m.tension = m.tension + (tt - m.tension) / ((if tt > m.tension { 0.15 } else { 1.0 }) * (RATE as float))
+            m.combat = m.combat + (ct - m.combat) / ((if ct > m.combat { 0.15 } else { 1.0 }) * (RATE as float))
+            stem = if m.boss_on && set.boss != null { set.boss } else { set.combat }
+            for ch in 0..2 {
+                x = pcm_at(set.exploration, m.cursor, ch) + m.tension * pcm_at(set.tension, m.cursor, ch) + m.combat * pcm_at(stem, m.cursor, ch)
+                if ch == 0 { mus_l = x } else { mus_r = x }
+            }
+            m.cursor = (m.cursor + 1) % loop_len
+            m.song_gain = math.min_float(1.0, m.song_gain + m.song_step)
+            mus_l = mus_l * m.song_gain
+            mus_r = mus_r * m.song_gain
+        } else if m.song != null {
+            mus_l = m.song_gain * pcm_at(m.song, m.song_pos, 0)
+            mus_r = m.song_gain * pcm_at(m.song, m.song_pos, 1)
+            m.song_pos = m.song_pos + 1
+            m.song_gain = math.max_float(0.0, math.min_float(1.0, m.song_gain + m.song_step))
+            pc = m.song as *Pcm
+            if (m.cue == Cue.Victory || m.cue == Cue.Credits) && m.song_pos >= pc.frames - 2 * RATE && m.title != null {
+                m.cue = Cue.Title
+                start_main(m, m.title, true, 0.0, 3.0, 2.0)
+            } else if m.song_pos >= pc.frames {
+                if m.song_loops { m.song_pos = 0 } else { m.song = null }
+            }
+        }
+        if m.fade != null {
+            mus_l = mus_l + m.fade_gain * pcm_at(m.fade, m.fade_pos, 0)
+            mus_r = mus_r + m.fade_gain * pcm_at(m.fade, m.fade_pos, 1)
+            m.fade_pos = m.fade_pos + 1
+            m.fade_gain = m.fade_gain + m.fade_step
+            if m.fade_gain <= 0.0 { m.fade = null }
+        }
+        // The bed.
+        bg = bed_gain0 + (m.bed_gain - bed_gain0) * k
+        bed_l = 0.0
+        bed_r = 0.0
+        if m.theme >= 0 && bg > 0.0001 {
+            m.bed_mix = math.min_float(1.0, m.bed_mix + 1.0 / (2.0 * (RATE as float)))
+            nb = m.beds[m.theme] as *Pcm
+            p = m.bed_pos[m.theme] % nb.frames
+            bed_l = m.bed_mix * sample(nb, p, 0)
+            bed_r = m.bed_mix * sample(nb, p, 1)
+            m.bed_pos[m.theme] = p + 1
+            if m.old_theme >= 0 && m.bed_mix < 1.0 {
+                ob = m.beds[m.old_theme] as *Pcm
+                q = m.bed_pos[m.old_theme] % ob.frames
+                bed_l = bed_l + (1.0 - m.bed_mix) * sample(ob, q, 0)
+                bed_r = bed_r + (1.0 - m.bed_mix) * sample(ob, q, 1)
+                m.bed_pos[m.old_theme] = q + 1
+            }
+            bed_l = bed_l * bg
+            bed_r = bed_r * bg
+        }
+        // The effects.
+        fx_l = 0.0
+        fx_r = 0.0
+        for i in 0..VOICES {
+            vc = &m.voices[i]
+            if !vc.active { continue }
+            pc = vc.pcm as *Pcm
+            ip = vc.pos as int
+            if ip >= pc.frames - 1 {
+                vc.active = false
+                continue
+            }
+            fr = vc.pos - (ip as float)
+            a = sample(pc, ip, 0) * (1.0 - fr) + sample(pc, ip + 1, 0) * fr
+            b = sample(pc, ip, 1) * (1.0 - fr) + sample(pc, ip + 1, 1) * fr
+            vc.sl = vc.sl + vc.lowpass * (a - vc.sl)
+            vc.sr = vc.sr + vc.lowpass * (b - vc.sr)
+            fx_l = fx_l + vc.left * vc.sl
+            fx_r = fx_r + vc.right * vc.sr
+            vc.pos = vc.pos + vc.rate
+        }
+        rg = rig0 + (m.rig_level - rig0) * k
+        if rg > 0.0001 {
+            hum = m.rig_hum as *Pcm
+            bm = m.rig_beam as *Pcm
+            bb = beam0 + (m.rig_beam_level - beam0) * k
+            x = 0.35 * rg * sample(hum, m.rig_pos % hum.frames, 0) + 0.65 * rg * bb * sample(bm, m.rig_pos % bm.frames, 0)
+            fx_l = fx_l + rl * x
+            fx_r = fx_r + rr * x
+            m.rig_pos = m.rig_pos + 1
+        }
+        if m.roar_level > 0.0 {
+            ro = m.roar as *Pcm
+            x = 0.5 * m.roar_level * sample(ro, m.roar_pos % ro.frames, 0)
+            fx_l = fx_l + ol * x
+            fx_r = fx_r + or_ * x
+            m.roar_pos = m.roar_pos + 1
+        }
+        // The chain: pause muffle, duck, underwater, limiter.
+        m.pause = m.pause + (pause_target - m.pause) / (0.2 * (RATE as float))
+        mv = m.music_volume
+        ev = m.effects_volume
+        pre_l = mv * mus_l + ev * bed_l
+        pre_r = mv * mus_r + ev * bed_r
+        a = 1.0 - 0.93 * m.pause
+        m.lp_l = m.lp_l + a * (pre_l - m.lp_l)
+        m.lp_r = m.lp_r + a * (pre_r - m.lp_r)
+        dk = duck0 + (m.duck - duck0) * k
+        gg = dk * (1.0 - 0.6 * m.pause)
+        dry_l = gg * m.lp_l + ev * fx_l
+        dry_r = gg * m.lp_r + ev * fx_r
+        m.under = m.under + (under_target - m.under) * under_k
+        w = m.under
+        if w > 0.0001 {
+            bco = 1.0 - 0.94 * w
+            m.uw1_l = m.uw1_l + bco * (dry_l - m.uw1_l)
+            m.uw1_r = m.uw1_r + bco * (dry_r - m.uw1_r)
+            m.uw2_l = m.uw2_l + bco * (m.uw1_l - m.uw2_l)
+            m.uw2_r = m.uw2_r + bco * (m.uw1_r - m.uw2_r)
+            uw = m.underwater as *Pcm
+            up = m.under_pos % uw.frames
+            m.under_pos = up + 1
+            dry_l = m.uw2_l * (1.0 - 0.45 * w) + ev * w * heart * sample(uw, up, 0)
+            dry_r = m.uw2_r * (1.0 - 0.45 * w) + ev * w * heart * sample(uw, up, 1)
+        }
+        peak = math.max_float(math.abs_float(dry_l), math.abs_float(dry_r))
+        m.env = if peak > m.env { peak } else { m.env * 0.99986 }
+        if m.env > 0.89 {
+            dry_l = dry_l * 0.89 / m.env
+            dry_r = dry_r * 0.89 / m.env
+        }
+        mem.set_float32(m.out, f * 8, math.max_float(-1.0, math.min_float(1.0, dry_l)))
+        mem.set_float32(m.out, f * 8 + 4, math.max_float(-1.0, math.min_float(1.0, dry_r)))
+    }
+    m.mixed = m.mixed + (BLOCK as long)
+}
+
+// Keep the device fed: mix blocks until about five are queued.
+pump(m: *Mixer, g: *Game) {
+    if m.stream == null { return }
+    guard = 0
+    while audio.stream_queued(m.stream) < BLOCK * 5 && guard < 12 {
+        mix_block(m, g)
+        data = bytes.string_from_ptr(m.out, BLOCK * 8)
+        _n, _e = audio.stream_push(m.stream, data, BLOCK * 8)
+        guard = guard + 1
+    }
+}

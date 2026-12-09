@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The sound, checked headlessly: every effect renders, warnings sit to the
+// side they come from and duck the music, the music's layers change only on
+// bar lines, and nothing clips.
+//
+//   ./run.sh check_sound
+import std.spec
+import std.math
+import std.mem
+import std.time
+import lowwater.world
+import lowwater.levels
+import lowwater.game
+import lowwater.sound
+
+block_peak(m: *Mixer) -> (float, bool) {
+    peak = 0.0
+    differs = false
+    for i in 0..sound.BLOCK {
+        l = mem.get_float32(m.out, i * 8)
+        r = mem.get_float32(m.out, i * 8 + 4)
+        peak = math.max_float(peak, math.max_float(math.abs_float(l), math.abs_float(r)))
+        if math.abs_float(l - r) > 0.0001 { differs = true }
+    }
+    return peak, differs
+}
+
+main() {
+    fw = spec.init()
+    c = levels.low_water()
+    started = time.now_ms()
+    m = sound.mixer_new("../assets/music")
+    println("  synthesized ${sound.sfx_count(m)} effect variants in ${time.now_ms() - started} ms")
+
+    spec.describe(fw, "the sound") {
+        spec.it("renders every effect") callback {
+            spec.assert_true(sound.sfx_count(m) >= 100, "${sound.sfx_count(m)} variants")
+            spec.assert_true(sound.sfx_frames(m, Sfx.Shot) > 4800, "a shot rings on")
+        }
+
+        spec.it("places a warning on the side it comes from") callback {
+            l, r, _d = sound.positional_gains(4.0, -1.0, 0.0, 7.0, -1.0)
+            spec.assert_true(r > l, "to the right: ${l} ${r}")
+            l2, r2, _d2 = sound.positional_gains(4.0, -1.0, 3.14159, 7.0, -1.0)
+            spec.assert_true(l2 > r2, "turned round, to the left: ${l2} ${r2}")
+        }
+
+        spec.it("changes the music's layers only on a bar line, and ducks it under warnings") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            sound.set_cue(m, Cue.Mission)
+            sound.mix_block(m, g)
+            g.intensity = 2
+            sound.mix_block(m, g)
+            spec.assert_eq(m.bar_intensity, 0, "not before the bar")
+            while m.cursor > sound.BLOCK { sound.mix_block(m, g) }
+            spec.assert_eq(m.bar_intensity, 2, "the combat layer comes in on the bar")
+            spec.assert_true(m.combat > 0.0, "and rises")
+            g.events.push(GameEvent { kind: Ev.Warning, placed: true, x: 7.0, z: -1.0 })
+            g.events.push(GameEvent { kind: Ev.Shot })
+            sound.queue_events(m, g)
+            sound.mix_block(m, g)
+            sound.mix_block(m, g)
+            spec.assert_true(m.duck < 0.9, "ducked to ${m.duck}")
+            peak, differs = block_peak(m)
+            spec.assert_true(peak > 0.0 && peak <= 1.0, "in range: ${peak}")
+            spec.assert_true(differs, "stereo")
+        }
+    }
+    return spec.run_summary(fw)
+}

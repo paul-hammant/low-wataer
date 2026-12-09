@@ -1,0 +1,1434 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Low Water: the window. aether-ui gives the window, the screens and the
+// HUD's words; ae3d draws the sector into the window's GPU view underneath;
+// a canvas over both takes the keyboard and the mouse and carries the HUD's
+// bars, crosshair and markers.
+//
+// Every word on screen is a native text widget, so AetherUIDriver can read
+// the run as a player sees it (the sector, the objective, the prompt, the
+// integrity, the ammunition) and drive it with the player's keys.
+//
+//   ./build.sh && ./build/low-water [--mission N] [--sector N] [--smoke] [--playtest]
+//
+// Ported from src/desktop.lisp and src/hud.lisp.
+
+import ui
+import ui (window, zstack, zstack_place, vstack, hstack, text, spacer, gpuview_create, gpuview_widget,
+    gpuview_available, gpuview_on_realize, gpuview_on_render, gpuview_on_resize, gpuview_request_render,
+    canvas_create, canvas_widget, canvas_on_key, canvas_on_key_release, canvas_on_move, canvas_on_click,
+    canvas_on_release, canvas_on_right_click, canvas_on_scroll, canvas_on_resize, canvas_clear,
+    canvas_fill_rect, canvas_redraw, fill_width, fill_height, on_frame, enable_test_server,
+    ui_state_s, ui_set_s, bind_text, set_hidden, set_width, set_height, style_text_color,
+    style_font_size, style_bg_color, text_anchor, on_click, app_quit, font_bold, text_color, font_size,
+    bg_color, margin, width, a11y_label)
+import std.os
+import std.os (os_getenv)
+import std.math
+import std.string
+import std.time
+import std.fs
+import ae3d.core
+import ae3d.gl
+import lowwater.world
+import lowwater.levels
+import lowwater.game
+import lowwater.progress
+import lowwater.pilot
+import lowwater.view
+import lowwater.sound
+
+const VERSION = "1.2.0"
+const WIDTH = 1280
+const HEIGHT = 720
+
+enum Screen { Title, Missions, Briefing, Play, Paused, Credits }
+
+// Colours of the HUD (hud.lisp).
+const WHITE[] = [0.93, 0.96, 0.98]
+const TEAL[] = [0.32, 0.96, 0.80]
+const AMBER[] = [1.0, 0.72, 0.26]
+const RED[] = [1.0, 0.27, 0.22]
+const DIM[] = [0.55, 0.63, 0.68]
+const BLUE[] = [0.36, 0.72, 0.98]
+
+// A line of text the screens and the HUD show: its widget and its state cell.
+struct Line {
+    w: Widget
+    s: int
+}
+
+struct App {
+    campaign: *Campaign
+    progress: *Progress
+    game: *Game
+    title_game: *Game
+    screen: Screen
+    screen_time: float
+    clock: float
+    fade: float
+    elapsed: float
+    deaths: int
+    kills: int
+    shots: int
+    hits: int
+    outcome_time: float
+    hitstop: float
+    mission: int
+    cursor: int
+    pause_row: int
+    recorded: bool
+    record: bool
+    history: int[8]
+    banner: string
+    banner_time: float
+    // Input: held keys, this frame's presses, the mouse.
+    forward: bool
+    back: bool
+    left: bool
+    right: bool
+    turn_left: bool
+    turn_right: bool
+    sprint: bool
+    crouch: bool
+    firing: bool
+    aim: bool
+    pressed: string[]
+    mouse_x: float
+    mouse_y: float
+    last_mx: float
+    last_my: float
+    have_mouse: bool
+    wheel: int
+    // The picture and the sound.
+    gpu: int
+    canvas: int
+    renderer: ptr
+    view: *View
+    mixer: *Mixer
+    px_w: int
+    px_h: int
+    w: float
+    h: float
+    frame_dt: float
+    last_t: float
+    // Automation.
+    smoke: bool
+    pilot: *Pilot
+    start_mission: int
+    start_sector: int
+    playtest: bool
+    split: float
+    frames: int
+    // The screens.
+    title_box: Widget
+    missions_box: Widget
+    briefing_box: Widget
+    hud_box: Widget
+    pause_box: Widget
+    lost_box: Widget
+    results_box: Widget
+    credits_box: Widget
+    stage: Widget
+    lines: Line[]
+    // HUD blocks placed by position.
+    top_left: Widget
+    centre: Widget
+    upper: Widget
+    bottom_left: Widget
+    bottom_right: Widget
+    boss: Widget
+}
+
+// ------------------------------------------------------------ text
+
+// Line ids, by name, into app.lines.
+const L_SECTOR = 0
+const L_OBJECTIVE = 1
+const L_PROMPT = 2
+const L_PICKUP = 3
+const L_LOG = 4
+const L_NOTICE = 5
+const L_WARNING = 6
+const L_INTRO = 7
+const L_WATER = 8
+const L_INTEGRITY = 9
+const L_WEAPON = 10
+const L_AMMO = 11
+const L_RESERVE = 12
+const L_RELOAD = 13
+const L_DROWNING = 14
+const L_BOSS = 15
+const L_CHECKPOINT = 16
+const L_M0 = 17
+const L_M1 = 18
+const L_M2 = 19
+const L_M3 = 20
+const L_DIFFICULTY = 21
+const L_MUSIC = 22
+const L_EFFECTS = 23
+const L_BANNER = 24
+const L_B_HEAD = 25
+const L_B_NAME = 26
+const L_B_GOAL = 27
+const L_B_TEXT = 28
+const L_B_DIFF = 29
+const L_P_MUSIC = 30
+const L_P_EFFECTS = 31
+const L_LOST_CAUSE = 32
+const L_LOST_RETRY = 33
+const L_R_HEAD = 34
+const L_R_OUTCOME = 35
+const L_R_TABLE = 36
+const L_R_NEXT = 37
+const L_R_EPILOGUE = 38
+const L_CREDITS = 39
+const L_M0_GOAL = 40
+const L_M1_GOAL = 41
+const L_M2_GOAL = 42
+const L_M3_GOAL = 43
+const LINES = 44
+
+// A text widget in the block it is written in, bound to its own state cell.
+line(_ctx: ptr, a: *App, id: int, initial: string, size: float, colour: float[]) -> Widget {
+    s = ui_state_s(initial)
+    w = text(_ctx, initial)
+    bind_text(w, s)
+    style_font_size(w, size)
+    style_text_color(w, colour[0], colour[1], colour[2])
+    a.lines[id] = Line { w: w, s: s }
+    return w
+}
+
+say(a: *App, id: int, value: string) { _u = ui_set_s(a.lines[id].s, value) }
+
+tint(a: *App, id: int, colour: float[]) { style_text_color(a.lines[id].w, colour[0], colour[1], colour[2]) }
+
+show(w: Widget, on: bool) {
+    if on { set_hidden(w, 0) } else { set_hidden(w, 1) }
+}
+
+// A fixed caption: no state, never changes.
+caption(_ctx: ptr, value: string, size: float, colour: float[]) -> Widget {
+    w = text(_ctx, value)
+    style_font_size(w, size)
+    style_text_color(w, colour[0], colour[1], colour[2])
+    return w
+}
+
+// ------------------------------------------------------------ screens
+
+build_title(_ctx: ptr, a: *App) -> Widget {
+    return vstack(_ctx, 14) {
+        bg_color(0.0, 0.01, 0.02, 0.35)
+        spacer()
+        caption("LOW WATER", 72.0, [0.86, 0.95, 1.0])
+        caption("THE BARRIER IS FAILING.  THE CHANNEL MUST OPEN.", 16.0, DIM)
+        caption("PRESS ENTER", 30.0, AMBER)
+        caption("OR CLICK TO BEGIN", 16.0, DIM)
+        spacer()
+        hstack(36) {
+            vstack(6) {
+                caption("MOUSE  LOOK", 14.0, WHITE)
+                caption("LMB  FIRE", 14.0, WHITE)
+                caption("SHIFT  SPRINT", 14.0, WHITE)
+                caption("SPACE  JUMP", 14.0, WHITE)
+                caption("R  RELOAD", 14.0, WHITE)
+                caption("ESC  PAUSE", 14.0, WHITE)
+            }
+            vstack(6) {
+                caption("WASD  MOVE", 14.0, WHITE)
+                caption("RMB  AIM", 14.0, WHITE)
+                caption("C  CROUCH", 14.0, WHITE)
+                caption("E  USE", 14.0, WHITE)
+                caption("1 - 4  WEAPONS", 14.0, WHITE)
+                caption("ARROWS  TURN", 14.0, WHITE)
+            }
+        }
+        caption("A FREE SOFTWARE GAME IN AETHER  --  PORTED FROM HTTPS://GITHUB.COM/ATGREEN/LOW-WATER", 12.0, DIM)
+        caption("V${VERSION}", 12.0, DIM)
+        spacer()
+    }
+}
+
+build_missions(_ctx: ptr, a: *App) -> Widget {
+    return vstack(_ctx, 8) {
+        bg_color(0.0, 0.01, 0.02, 0.82)
+        spacer()
+        caption("CAMPAIGN", 40.0, WHITE)
+        caption("THE LAST SHIFT AT THE BARRIER", 14.0, DIM)
+        for i in 0..4 {
+            row = line(a, L_M0 + i, "", 22.0, WHITE)
+            on_click(row) callback { choose_row(a, i) }
+            line(a, L_M0_GOAL + i, "", 13.0, DIM)
+        }
+        dr = line(a, L_DIFFICULTY, "", 18.0, DIM)
+        on_click(dr) callback { choose_row(a, 4) }
+        mr = line(a, L_MUSIC, "", 18.0, DIM)
+        on_click(mr) callback { choose_row(a, 5) }
+        er = line(a, L_EFFECTS, "", 18.0, DIM)
+        on_click(er) callback { choose_row(a, 6) }
+        line(a, L_BANNER, "", 22.0, TEAL)
+        caption("UP / DOWN  SELECT     LEFT / RIGHT  CHANGE     ENTER  CONFIRM     ESC  BACK", 13.0, DIM)
+        spacer()
+    }
+}
+
+build_briefing(_ctx: ptr, a: *App) -> Widget {
+    return vstack(_ctx, 10) {
+        bg_color(0.0, 0.01, 0.02, 0.85)
+        spacer()
+        line(a, L_B_HEAD, "", 15.0, TEAL)
+        line(a, L_B_NAME, "", 40.0, WHITE)
+        line(a, L_B_GOAL, "", 17.0, AMBER)
+        line(a, L_B_TEXT, "", 16.0, WHITE)
+        line(a, L_B_DIFF, "", 14.0, DIM)
+        deploy = caption("PRESS ENTER TO DEPLOY", 26.0, AMBER)
+        on_click(deploy) callback { deploy_mission(a) }
+        caption("ESC  BACK TO CAMPAIGN", 13.0, DIM)
+        spacer()
+    }
+}
+
+build_hud(_ctx: ptr, a: *App) -> Widget {
+    return zstack(_ctx) {
+        a.top_left = vstack(2) {
+            bg_color(0.01, 0.025, 0.035, 0.62)
+            margin(6, 10, 6, 10)
+            line(a, L_SECTOR, "", 13.0, DIM)
+            line(a, L_OBJECTIVE, "", 16.0, WHITE)
+        }
+        a.boss = vstack(2) {
+            bg_color(0.01, 0.025, 0.035, 0.7)
+            line(a, L_BOSS, "MAINTENANCE RIG  -  COOLANT CORES", 13.0, RED)
+        }
+        a.upper = vstack(4) {
+            line(a, L_WARNING, "", 22.0, BLUE)
+            line(a, L_INTRO, "", 26.0, WHITE)
+            line(a, L_NOTICE, "", 15.0, AMBER)
+            line(a, L_CHECKPOINT, "", 15.0, TEAL)
+        }
+        a.centre = vstack(4) {
+            line(a, L_DROWNING, "", 26.0, RED)
+            line(a, L_RELOAD, "", 14.0, AMBER)
+            line(a, L_PROMPT, "", 17.0, WHITE)
+            line(a, L_PICKUP, "", 15.0, TEAL)
+            line(a, L_LOG, "", 14.0, WHITE)
+        }
+        a.bottom_left = vstack(4) {
+            bg_color(0.01, 0.025, 0.035, 0.62)
+            margin(6, 10, 6, 10)
+            line(a, L_WATER, "", 14.0, BLUE)
+            line(a, L_INTEGRITY, "", 14.0, TEAL)
+        }
+        a.bottom_right = vstack(2) {
+            bg_color(0.01, 0.025, 0.035, 0.62)
+            margin(6, 10, 6, 10)
+            line(a, L_WEAPON, "", 13.0, DIM)
+            line(a, L_AMMO, "", 30.0, WHITE)
+            line(a, L_RESERVE, "", 13.0, DIM)
+        }
+    }
+}
+
+build_pause(_ctx: ptr, a: *App) -> Widget {
+    return vstack(_ctx, 10) {
+        bg_color(0.0, 0.0, 0.0, 0.55)
+        spacer()
+        caption("PAUSED", 40.0, WHITE)
+        r = caption("ESC  RESUME", 18.0, AMBER)
+        on_click(r) callback { resume(a) }
+        caption("BACKSPACE  RESTART MISSION", 18.0, WHITE)
+        q = caption("Q  QUIT TO CAMPAIGN", 18.0, WHITE)
+        on_click(q) callback { enter(a, Screen.Missions) }
+        line(a, L_P_MUSIC, "", 16.0, WHITE)
+        line(a, L_P_EFFECTS, "", 16.0, DIM)
+        caption("UP / DOWN  SELECT     LEFT / RIGHT  VOLUME", 13.0, DIM)
+        spacer()
+    }
+}
+
+build_lost(_ctx: ptr, a: *App) -> Widget {
+    return vstack(_ctx, 10) {
+        bg_color(0.12, 0.0, 0.0, 0.35)
+        spacer()
+        caption("SIGNAL LOST", 56.0, RED)
+        line(a, L_LOST_CAUSE, "", 18.0, BLUE)
+        again = line(a, L_LOST_RETRY, "R  RETRY FROM CHECKPOINT", 18.0, WHITE)
+        on_click(again) callback { retry(a) }
+        q = caption("Q  QUIT TO CAMPAIGN", 16.0, DIM)
+        on_click(q) callback { enter(a, Screen.Missions) }
+        spacer()
+    }
+}
+
+build_results(_ctx: ptr, a: *App) -> Widget {
+    return vstack(_ctx, 10) {
+        bg_color(0.0, 0.02, 0.03, 0.6)
+        spacer()
+        line(a, L_R_HEAD, "", 15.0, TEAL)
+        line(a, L_R_OUTCOME, "", 56.0, WHITE)
+        line(a, L_R_TABLE, "", 17.0, WHITE)
+        onward = line(a, L_R_NEXT, "", 20.0, AMBER)
+        on_click(onward) callback { continue_on(a) }
+        line(a, L_R_EPILOGUE, "", 14.0, DIM)
+        spacer()
+    }
+}
+
+const CREDITS[] = [
+    "THE BARRIER HOLDS", "",
+    "THE CORE IS DARK.  ONE BY ONE THE MACHINES STAND STILL.",
+    "THE CHANNEL DRAINS, THE LOCKS SETTLE, THE STORM BLOWS ITSELF OUT.",
+    "BY MORNING THE CITY BEHIND THE BARRIER IS DRY.",
+    "NOBODY THERE WILL EVER KNOW YOUR NAME.  THAT WAS THE JOB.", "",
+    "LOW WATER", "A FREE SOFTWARE GAME, PORTED FROM COMMON LISP TO AETHER", "HTTPS://GITHUB.COM/ATGREEN/LOW-WATER", "",
+    "RUNS ON", "AETHER, AE3D AND AETHER-UI", "",
+    "SCORE", "COMPOSED IN GLOOPY", "WITH THE VERSILIAN COMMUNITY SAMPLE LIBRARY (CC0)", "",
+    "BUILT WITH", "CLAUDE CODE", "", "THANK YOU FOR PLAYING"
+]
+
+build_credits(_ctx: ptr, a: *App) -> Widget {
+    return vstack(_ctx, 8) {
+        bg_color(0.0, 0.01, 0.02, 0.85)
+        spacer()
+        line(a, L_CREDITS, "", 16.0, WHITE)
+        c = caption("ENTER  CONTINUE", 18.0, AMBER)
+        on_click(c) callback { leave_credits(a) }
+        spacer()
+    }
+}
+
+// ------------------------------------------------------------ moving between screens
+
+enter(a: *App, s: Screen) {
+    a.screen = s
+    a.screen_time = 0.0
+    if s == Screen.Title || s == Screen.Missions || s == Screen.Credits {
+        a.title_game = title_game(a.campaign)
+    }
+    if s == Screen.Missions { a.banner_time = 0.0 }
+}
+
+title_game(c: *Campaign) -> *Game {
+    g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+    g.gate_open = true
+    g.gate_time = 5.0
+    g.water_level = 1.0
+    if g.machines.len > 1 {
+        g.machines[0].yaw = 2.6
+        g.machines[1].yaw = -2.7
+    }
+    return g
+}
+
+highest_unlocked(a: *App) -> int {
+    best = 0
+    for i in 0..4 {
+        if progress.mission_unlocked(a.progress, a.campaign, i) { best = i }
+    }
+    return best
+}
+
+start_mission(a: *App) {
+    g = game.begin_mission(a.campaign, a.mission, a.progress.difficulty, a.progress.upgrades)
+    if a.start_sector > 0 && a.mission == a.start_mission { g = game.skip_to_sector(g, a.start_sector) }
+    if a.mission == 0 && g.sector_index == 0 {
+        g.notice = "THE SURGE IS RISING  -  RUN THE PUMPS"
+        g.notice_time = 6.0
+    }
+    a.game = g
+    a.screen = Screen.Play
+    a.screen_time = 0.0
+    a.fade = 1.0
+    a.elapsed = 0.0
+    a.split = 0.0
+    a.deaths = 0
+    a.kills = 0
+    a.shots = 0
+    a.hits = 0
+    a.outcome_time = 0.0
+    a.recorded = false
+    a.record = false
+    a.pilot = pilot.pilot_new()
+}
+
+deploy_mission(a: *App) {
+    if a.screen != Screen.Briefing || a.screen_time <= 0.3 { return }
+    sound.play(a.mixer, Sfx.UiSelect, false, 0.0, 0.0)
+    start_mission(a)
+}
+
+resume(a: *App) {
+    if a.screen == Screen.Paused {
+        a.screen = Screen.Play
+        sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+    }
+}
+
+retry(a: *App) {
+    if a.screen == Screen.Play && a.game.status == Status.Lost {
+        a.game = game.retry_game(a.game)
+        a.outcome_time = 0.0
+        a.fade = 0.6
+    }
+}
+
+continue_on(a: *App) {
+    if a.screen != Screen.Play || a.game.status != Status.Won || a.outcome_time <= 2.0 { return }
+    sound.play(a.mixer, Sfx.UiSelect, false, 0.0, 0.0)
+    next = a.mission + 1
+    if next >= world.mission_count(a.campaign) {
+        enter(a, Screen.Credits)
+    } else if progress.mission_unlocked(a.progress, a.campaign, next) {
+        a.mission = next
+        enter(a, Screen.Briefing)
+    } else {
+        a.cursor = a.mission
+        enter(a, Screen.Missions)
+    }
+}
+
+leave_credits(a: *App) {
+    if a.screen_time <= 1.0 { return }
+    sound.play(a.mixer, Sfx.UiSelect, false, 0.0, 0.0)
+    a.cursor = 0
+    enter(a, Screen.Missions)
+}
+
+save(a: *App) { _s = progress.save(a.progress) }
+
+apply_volumes(a: *App) {
+    sound.set_volumes(a.mixer, progress.volume_gain(a.progress.music_volume), progress.volume_gain(a.progress.effects_volume))
+}
+
+change_volume(a: *App, which: int, delta: int) {
+    if which == 0 {
+        a.progress.music_volume = math.max_int(0, math.min_int(10, a.progress.music_volume + delta))
+    } else {
+        a.progress.effects_volume = math.max_int(0, math.min_int(10, a.progress.effects_volume + delta))
+    }
+    apply_volumes(a)
+    save(a)
+    sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+}
+
+// A row of the campaign screen chosen (Enter, or a click on it).
+choose_row(a: *App, row: int) {
+    if a.screen != Screen.Missions { return }
+    a.cursor = row
+    if row == 4 {
+        a.progress.difficulty = ((a.progress.difficulty as int + 1) % 3) as Difficulty
+        save(a)
+        sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+    } else if row == 5 || row == 6 {
+        lvl = if row == 5 { a.progress.music_volume } else { a.progress.effects_volume }
+        change_volume(a, row - 5, if lvl >= 10 { -10 } else { 1 })
+    } else if progress.mission_unlocked(a.progress, a.campaign, row) {
+        sound.play(a.mixer, Sfx.UiSelect, false, 0.0, 0.0)
+        a.mission = row
+        enter(a, Screen.Briefing)
+    } else {
+        sound.play(a.mixer, Sfx.DryFire, false, 0.0, 0.0)
+    }
+}
+
+// ------------------------------------------------------------ keys
+
+key_down(a: *App, k: string) {
+    a.pressed.push(k)
+    if k == "w" || k == "W" { a.forward = true }
+    if k == "s" || k == "S" { a.back = true }
+    if k == "a" || k == "A" { a.left = true }
+    if k == "d" || k == "D" { a.right = true }
+    if k == "c" || k == "C" { a.crouch = true }
+    if k == "Left" { a.turn_left = true }
+    if k == "Right" { a.turn_right = true }
+    // Shift folds into the letter: a shifted W is a sprint.
+    a.sprint = k == "W"
+}
+
+key_up(a: *App, k: string) {
+    if k == "w" || k == "W" {
+        a.forward = false
+        a.sprint = false
+    }
+    if k == "s" || k == "S" { a.back = false }
+    if k == "a" || k == "A" { a.left = false }
+    if k == "d" || k == "D" { a.right = false }
+    if k == "c" || k == "C" { a.crouch = false }
+    if k == "Left" { a.turn_left = false }
+    if k == "Right" { a.turn_right = false }
+}
+
+was_pressed(a: *App, k: string) -> bool {
+    for p in a.pressed {
+        if p == k { return true }
+    }
+    return false
+}
+
+enter_pressed(a: *App) -> bool { return was_pressed(a, "Return") || was_pressed(a, "KP_Enter") || was_pressed(a, "click") }
+
+remember_arrow(a: *App, code: int) {
+    for i in 0..7 { a.history[i] = a.history[i + 1] }
+    a.history[7] = code
+}
+
+history_is(a: *App, codes: int[]) -> bool {
+    for i in 0..8 {
+        if a.history[i] != codes[i] { return false }
+    }
+    return true
+}
+
+// The campaign screen's keys, and its codes (UP DOWN UP DOWN LEFT LEFT RIGHT
+// RIGHT unlocks every mission; LEFT RIGHT LEFT RIGHT UP UP DOWN DOWN rolls the credits).
+missions_keys(a: *App) {
+    for k in a.pressed {
+        code = if k == "Up" { 1 } else if k == "Down" { 2 } else if k == "Left" { 3 } else if k == "Right" { 4 } else { 0 }
+        if code > 0 { remember_arrow(a, code) }
+    }
+    if history_is(a, [3, 4, 3, 4, 1, 1, 2, 2]) {
+        a.history = [0, 0, 0, 0, 0, 0, 0, 0]
+        sound.play(a.mixer, Sfx.UiSelect, false, 0.0, 0.0)
+        enter(a, Screen.Credits)
+        return
+    }
+    if history_is(a, [1, 2, 1, 2, 3, 3, 4, 4]) {
+        a.history = [0, 0, 0, 0, 0, 0, 0, 0]
+        a.progress.unlocked = 4
+        a.banner = "ALL MISSIONS UNLOCKED"
+        a.banner_time = 3.0
+        save(a)
+        sound.play(a.mixer, Sfx.Checkpoint, false, 0.0, 0.0)
+    }
+    if was_pressed(a, "Escape") {
+        sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+        enter(a, Screen.Title)
+    } else if was_pressed(a, "Up") {
+        a.cursor = (a.cursor + 6) % 7
+        sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+    } else if was_pressed(a, "Down") {
+        a.cursor = (a.cursor + 1) % 7
+        sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+    } else if a.cursor == 4 && was_pressed(a, "Left") {
+        a.progress.difficulty = ((a.progress.difficulty as int + 2) % 3) as Difficulty
+        save(a)
+        sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+    } else if a.cursor == 4 && was_pressed(a, "Right") {
+        choose_row(a, 4)
+    } else if a.cursor >= 5 && was_pressed(a, "Left") {
+        change_volume(a, a.cursor - 5, -1)
+    } else if a.cursor >= 5 && was_pressed(a, "Right") {
+        change_volume(a, a.cursor - 5, 1)
+    } else if enter_pressed(a) {
+        choose_row(a, a.cursor)
+    }
+}
+
+menu_keys(a: *App) {
+    match a.screen {
+        Title -> {
+            if was_pressed(a, "Escape") { app_quit() }
+            if enter_pressed(a) {
+                sound.play(a.mixer, Sfx.UiSelect, false, 0.0, 0.0)
+                a.cursor = highest_unlocked(a)
+                enter(a, Screen.Missions)
+            }
+        }
+        Missions -> missions_keys(a)
+        Briefing -> {
+            if was_pressed(a, "Escape") {
+                sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+                enter(a, Screen.Missions)
+            } else if enter_pressed(a) {
+                deploy_mission(a)
+            }
+        }
+        Credits -> {
+            if enter_pressed(a) || was_pressed(a, "Escape") { leave_credits(a) }
+        }
+        Paused -> {
+            if was_pressed(a, "Up") || was_pressed(a, "Down") {
+                a.pause_row = 1 - a.pause_row
+                sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+            }
+            if was_pressed(a, "Left") { change_volume(a, a.pause_row, -1) }
+            if was_pressed(a, "Right") { change_volume(a, a.pause_row, 1) }
+            if was_pressed(a, "Escape") || was_pressed(a, "click") { resume(a) }
+            if was_pressed(a, "BackSpace") { start_mission(a) }
+            if was_pressed(a, "q") || was_pressed(a, "Q") { enter(a, Screen.Missions) }
+        }
+        Play -> {}
+    }
+}
+
+// The frame's controls for the runner.
+controls(a: *App) -> Controls {
+    c = game.controls()
+    if a.forward { c.forward = c.forward + 1.0 }
+    if a.back { c.forward = c.forward - 1.0 }
+    if a.right { c.strafe = c.strafe + 1.0 }
+    if a.left { c.strafe = c.strafe - 1.0 }
+    c.mouse_x = a.mouse_x
+    c.mouse_y = a.mouse_y
+    if a.turn_left { c.mouse_x = c.mouse_x - 1100.0 * a.frame_dt }
+    if a.turn_right { c.mouse_x = c.mouse_x + 1100.0 * a.frame_dt }
+    if was_pressed(a, "Up") { c.mouse_y = c.mouse_y - 60.0 }
+    if was_pressed(a, "Down") { c.mouse_y = c.mouse_y + 60.0 }
+    c.fire = a.firing || was_pressed(a, "click")
+    c.interact = was_pressed(a, "e") || was_pressed(a, "E")
+    c.reload = was_pressed(a, "r") || was_pressed(a, "R")
+    c.sprint = a.sprint
+    c.crouch = a.crouch
+    c.jump = was_pressed(a, "space")
+    c.aim = a.aim
+    if was_pressed(a, "1") { c.weapon = Weapon.Sidearm as int }
+    if was_pressed(a, "2") { c.weapon = Weapon.Carbine as int }
+    if was_pressed(a, "3") { c.weapon = Weapon.Scatter as int }
+    if was_pressed(a, "4") { c.weapon = Weapon.Harpoon as int }
+    if a.wheel != 0 && c.weapon < 0 { c.weapon = cycle_weapon(a.game, a.wheel) }
+    return c
+}
+
+// The next weapon held, round the order sidearm, carbine, scattergun, harpoon.
+cycle_weapon(g: *Game, step: int) -> int {
+    order = make([]int, 0)
+    order.push(0)
+    order.push(1)
+    if g.has_scatter { order.push(2) }
+    if g.has_harpoon { order.push(3) }
+    at = 0
+    for i in 0..order.len {
+        if order[i] == g.weapon as int { at = i }
+    }
+    return order[(at + step + order.len) % order.len]
+}
+
+// ------------------------------------------------------------ a frame
+
+update(a: *App, dt: float) {
+    a.clock = a.clock + dt
+    a.screen_time = a.screen_time + dt
+    a.banner_time = math.max_float(0.0, a.banner_time - dt)
+    a.fade = math.max_float(0.0, a.fade - 1.4 * dt)
+    if a.screen != Screen.Play {
+        menu_keys(a)
+    } else {
+        play_frame(a, dt)
+    }
+    a.pressed = make([]string, 0)
+    a.mouse_x = 0.0
+    a.mouse_y = 0.0
+    a.wheel = 0
+}
+
+play_frame(a: *App, dt: float) {
+    g = a.game
+    if g.status == Status.Playing && (was_pressed(a, "Escape")) && !a.smoke {
+        a.screen = Screen.Paused
+        sound.play(a.mixer, Sfx.UiMove, false, 0.0, 0.0)
+        return
+    }
+    if was_pressed(a, "BackSpace") {
+        start_mission(a)
+        return
+    }
+    if g.status == Status.Lost {
+        a.outcome_time = a.outcome_time + dt
+        if was_pressed(a, "r") || was_pressed(a, "R") { retry(a) }
+        if was_pressed(a, "q") || was_pressed(a, "Q") { enter(a, Screen.Missions) }
+        return
+    }
+    if g.status == Status.Won {
+        a.outcome_time = a.outcome_time + dt
+        if !a.recorded && !a.smoke {
+            a.recorded = true
+            a.record = progress.record_mission(a.progress, a.campaign, g.mission, a.elapsed, g.caches_found.len)
+            save(a)
+        }
+        if enter_pressed(a) { continue_on(a) }
+        if a.smoke && a.outcome_time > 1.0 { finish_smoke(a) }
+        return
+    }
+    // Playing: a step of the rules (several when the autopilot runs fast).
+    steps = 1
+    if a.smoke { steps = if a.frames < 360 { 1 } else { 4 } }
+    for _s in 0..steps {
+        if g.status != Status.Playing { break }
+        c = controls(a)
+        step_dt = dt
+        if a.smoke {
+            c, step_dt = pilot.drive(a.pilot, g)
+        }
+        if a.hitstop > 0.0 {
+            a.hitstop = a.hitstop - dt
+            step_dt = 0.1 * step_dt
+        }
+        sector = g.sector_index
+        game.step(g, step_dt, c)
+        a.elapsed = a.elapsed + step_dt
+        if g.sector_index != sector && a.playtest {
+            println("split  sector ${sector + 1}  ${a.elapsed - a.split} s")
+            a.split = a.elapsed
+        }
+        for e in g.events {
+            if e.kind == Ev.MachineDeath {
+                a.kills = a.kills + 1
+                if !a.smoke { a.hitstop = 0.06 }
+            }
+            if e.kind == Ev.Shot || e.kind == Ev.CarbineShot || e.kind == Ev.ScatterShot { a.shots = a.shots + 1 }
+            if e.kind == Ev.Hit { a.hits = a.hits + 1 }
+        }
+        if g.status == Status.Lost {
+            a.deaths = a.deaths + 1
+            if a.smoke {
+                println("smoke: lost in sector ${g.sector_index + 1}")
+                exit(1)
+            }
+        }
+        sound.queue_events(a.mixer, g)
+        view.view_react(a.view, g)
+    }
+}
+
+finish_smoke(a: *App) {
+    g = a.game
+    alive = 0
+    for m in g.machines {
+        if m.health > 0 { alive = alive + 1 }
+    }
+    m = world.mission_at(a.campaign, g.mission)
+    if alive > 0 || !g.gate_open || !a.mixer.heard_warning {
+        println("smoke: ${m.name} won with ${alive} machines alive, gate ${g.gate_open}, warning heard ${a.mixer.heard_warning}")
+        exit(1)
+    }
+    println("Smoke route, ${m.name}: all ${world.sector_count(m)} sectors, ${a.kills} machines destroyed, and the audio checks passed.")
+    if a.start_mission < 0 && g.mission + 1 < world.mission_count(a.campaign) {
+        a.mission = g.mission + 1
+        start_mission(a)
+        a.smoke = true
+        return
+    }
+    app_quit()
+}
+
+// ------------------------------------------------------------ what the HUD says
+
+objective_text(g: *Game) -> string {
+    s = game.current_sector(g)
+    return match g.finale {
+        Defend -> if game.threats_remain(g) { "CLEAR THE CONTROL DECK" } else { "REACH THE RELAY" }
+        Purge -> "SURGE PURGE - RELOAD AND PREPARE"
+        Reserve -> "CLEAR THE RESERVE MACHINES"
+        Ready -> "OPEN THE EVACUATION CHANNEL"
+        NoFinale -> objective_plain(g, s)
+    }
+}
+
+objective_plain(g: *Game, s: *Sector) -> string {
+    if g.gate_open && game.threats_remain(g) { return "CLEAR THE MACHINES  -  ${game.holding_machines(g)} LEFT" }
+    if g.gate_open { return s.approach }
+    if g.breakers_reset < s.breakers.len {
+        if g.breakers_reset == 0 { return "RESET THE WEST BREAKER" }
+        return "RESET THE EAST BREAKER"
+    }
+    return s.objective
+}
+
+// The prompt for the control in reach, and whether E works it.
+prompt_text(g: *Game) -> (string, bool) {
+    s = game.current_sector(g)
+    p = game.available_panel(g)
+    if p == Panel.Gate { return string.substring(s.prompt, 3, string.length(s.prompt)), true }
+    if p == Panel.GateLocked { return "RESET BOTH BREAKERS FIRST", false }
+    if p == Panel.Breaker { return "RESET BREAKER", true }
+    if p == Panel.ValveFill { return "FLOOD THE LOCK", true }
+    if p == Panel.ValveDrain { return "DRAIN THE LOCK", true }
+    if p == Panel.Pumps { return "RUN THE PUMPS", true }
+    if p == Panel.PumpsCharging { return "PUMPS RECHARGING  ${math.ceil(g.pump_cooldown) as int}", false }
+    if p == Panel.PumpsLocked { return "PUMPS OVERRIDDEN BY THE PURGE", false }
+    if p == Panel.Sealed {
+        if g.finale == Finale.Purge { return "WAIT FOR THE PURGE", false }
+        return "CONTROL LOCKED DURING ALERT", false
+    }
+    if p == Panel.HatchSealed { return "HATCH HELD BY MACHINES  -  ${game.holding_machines(g)} LEFT", false }
+    if p == Panel.Evacuation {
+        if game.last_sector(g) { return game.current_mission(g).final_prompt, true }
+        return "ENTER NEXT SECTOR", true
+    }
+    return "", false
+}
+
+flood_critical(g: *Game) -> bool {
+    return g.flood > 0.9 && g.pumping == 0.0 && g.gate_open && g.pump_cooldown == 0.0 &&
+           g.status == Status.Playing && g.finale != Finale.Purge
+}
+
+water_state(g: *Game) -> string {
+    if game.head_under(g) { return "DROWNING" }
+    if g.pumping > 0.0 { return "PUMPING" }
+    if g.surge_rise > 0.0 { return "SURGE" }
+    return "RISING"
+}
+
+volume_label(name: string, n: int) -> string {
+    bar = ""
+    for i in 0..10 { bar = "${bar}${if i < n { "#" } else { "-" }}" }
+    pad = name
+    while string.length(pad) < 13 { pad = "${pad} " }
+    return "${pad}< ${bar} >"
+}
+
+fmt1(x: float) -> string {
+    t = math.round(x * 10.0) as int
+    return "${t / 10}.${t % 10}"
+}
+
+two(n: int) -> string {
+    if n < 10 { return "0${n}" }
+    return "${n}"
+}
+
+// Every text widget's words for this frame, and which screens show.
+refresh_text(a: *App) {
+    show(a.title_box, a.screen == Screen.Title)
+    show(a.missions_box, a.screen == Screen.Missions)
+    show(a.briefing_box, a.screen == Screen.Briefing)
+    show(a.credits_box, a.screen == Screen.Credits)
+    play = a.screen == Screen.Play || a.screen == Screen.Paused
+    g = a.game
+    show(a.pause_box, a.screen == Screen.Paused)
+    show(a.lost_box, play && g != null && g.status == Status.Lost)
+    show(a.results_box, play && g != null && g.status == Status.Won && a.outcome_time > 1.2)
+    show(a.hud_box, play && g != null && !(g.status == Status.Won && a.outcome_time > 1.2))
+    if a.screen == Screen.Missions { refresh_missions(a) }
+    if a.screen == Screen.Briefing { refresh_briefing(a) }
+    if a.screen == Screen.Credits {
+        text = ""
+        for l in CREDITS { text = "${text}${l}\n" }
+        say(a, L_CREDITS, text)
+    }
+    if a.screen == Screen.Paused {
+        say(a, L_P_MUSIC, volume_label("MUSIC", a.progress.music_volume))
+        say(a, L_P_EFFECTS, volume_label("EFFECTS", a.progress.effects_volume))
+        tint(a, L_P_MUSIC, if a.pause_row == 0 { WHITE } else { DIM })
+        tint(a, L_P_EFFECTS, if a.pause_row == 1 { WHITE } else { DIM })
+    }
+    if play && g != null {
+        refresh_hud(a, g)
+        if g.status == Status.Lost {
+            say(a, L_LOST_CAUSE, if g.drowned { "THE GALLERY FLOODED" } else { "" })
+            say(a, L_LOST_RETRY, if g.checkpoint != null { "R  RETRY FROM CHECKPOINT" } else { "R  RESTART" })
+        }
+        if g.status == Status.Won { refresh_results(a, g) }
+    }
+}
+
+refresh_missions(a: *App) {
+    for i in 0..4 {
+        m = world.mission_at(a.campaign, i)
+        open = progress.mission_unlocked(a.progress, a.campaign, i)
+        status = "LOCKED"
+        if !world.mission_playable(a.campaign, i) {
+            status = "IN PREPARATION"
+        } else if open && a.progress.best[i] > 0.0 {
+            status = "BEST ${progress.format_time(a.progress.best[i])}"
+        } else if open {
+            status = "NEW"
+        }
+        mark = if a.cursor == i { "> " } else { "  " }
+        say(a, L_M0 + i, "${mark}${m.code}  ${m.name}    ${status}")
+        say(a, L_M0_GOAL + i, "      ${m.goal}")
+        tint(a, L_M0 + i, if !open { DIM } else if a.cursor == i { AMBER } else { WHITE })
+    }
+    d = game.difficulty_label(a.progress.difficulty)
+    say(a, L_DIFFICULTY, "${if a.cursor == 4 { "> " } else { "  " }}DIFFICULTY   < ${d} >")
+    say(a, L_MUSIC, "${if a.cursor == 5 { "> " } else { "  " }}${volume_label("MUSIC", a.progress.music_volume)}")
+    say(a, L_EFFECTS, "${if a.cursor == 6 { "> " } else { "  " }}${volume_label("EFFECTS", a.progress.effects_volume)}")
+    for k in 4..7 { tint(a, L_DIFFICULTY + k - 4, if a.cursor == k { WHITE } else { DIM }) }
+    say(a, L_BANNER, if a.banner_time > 0.0 { a.banner } else { "" })
+}
+
+refresh_briefing(a: *App) {
+    m = world.mission_at(a.campaign, a.mission)
+    say(a, L_B_HEAD, "MISSION ${a.mission + 1} OF ${world.mission_count(a.campaign)}")
+    say(a, L_B_NAME, m.name)
+    say(a, L_B_GOAL, "OBJECTIVE  -  ${m.goal}")
+    // The briefing types itself out at 40 characters a second.
+    shown = math.max_float(0.0, 40.0 * (a.screen_time - 0.4))
+    out = ""
+    used = 0.0
+    for l in m.briefing {
+        n = string.length(l)
+        take = math.min_int(n, math.max_int(0, (shown - used) as int))
+        out = "${out}${string.substring(l, 0, take)}\n"
+        used = used + (n as float)
+    }
+    say(a, L_B_TEXT, out)
+    say(a, L_B_DIFF, "DIFFICULTY  ${game.difficulty_label(a.progress.difficulty)}")
+}
+
+refresh_hud(a: *App, g: *Game) {
+    s = game.current_sector(g)
+    say(a, L_SECTOR, "SECTOR ${g.sector_index + 1}/${game.sector_count(g)}  ${s.label}")
+    say(a, L_OBJECTIVE, objective_text(g))
+    playing = g.status == Status.Playing
+    p, usable = prompt_text(g)
+    if !playing { p = "" }
+    say(a, L_PROMPT, if p == "" { "" } else if usable { "[E]  ${p}" } else { p })
+    tint(a, L_PROMPT, if usable { WHITE } else { AMBER })
+    say(a, L_PICKUP, if g.pickup_time > 0.0 { g.pickup_text } else { "" })
+    logs = game.terminal_log(g)
+    log = ""
+    if logs.len > 0 {
+        log = "CREW LOG"
+        for l in logs { log = "${log}\n${l}" }
+    }
+    say(a, L_LOG, log)
+    // The upper band: warnings, then the sector's name, then a notice, then the checkpoint.
+    warn = ""
+    if game.wave_incoming(g) { warn = "WAVE INCOMING  -  TAKE COVER" }
+    if flood_critical(g) { warn = if warn == "" { "FLOOD CRITICAL  -  RUN THE PUMPS" } else { "${warn}\nFLOOD CRITICAL  -  RUN THE PUMPS" } }
+    say(a, L_WARNING, warn)
+    tint(a, L_WARNING, if game.wave_incoming(g) { BLUE } else { RED })
+    intro = ""
+    if warn == "" && g.sector_time < 4.0 && playing { intro = "SECTOR ${g.sector_index + 1}\n${s.label}" }
+    say(a, L_INTRO, intro)
+    say(a, L_NOTICE, if warn == "" && g.notice_time > 0.0 { g.notice } else { "" })
+    say(a, L_CHECKPOINT, if warn == "" && intro == "" && g.checkpoint_message_time > 0.0 { "CHECKPOINT SAVED" } else { "" })
+    say(a, L_WATER, "WATER ${fmt1(g.flood)}M    ${water_state(g)}")
+    tint(a, L_WATER, if g.pumping > 0.0 { TEAL } else if g.flood > 0.9 || game.head_under(g) { RED } else { BLUE })
+    say(a, L_INTEGRITY, "INTEGRITY  ${math.max_int(0, g.health)}")
+    tint(a, L_INTEGRITY, if g.health < 35 { RED } else { TEAL })
+    say(a, L_WEAPON, game.weapon_label(g.weapon))
+    loaded = game.loaded_rounds(g)
+    say(a, L_AMMO, two(loaded))
+    tint(a, L_AMMO, if loaded == 0 { RED } else { WHITE })
+    reserve = ""
+    if g.weapon != Weapon.Sidearm {
+        r = game.reserve_rounds(g, g.weapon)
+        reserve = if r == 0 { "RESERVE  EMPTY" } else { "RESERVE  ${r}" }
+    }
+    say(a, L_RESERVE, reserve)
+    reload = ""
+    if g.reload_time > 0.0 {
+        reload = "RELOADING"
+    } else if loaded == 0 && playing {
+        reload = if game.reserve_rounds(g, g.weapon) == 0 { "NO RESERVE  -  PRESS 1" } else { "R  RELOAD" }
+    }
+    say(a, L_RELOAD, reload)
+    say(a, L_DROWNING, if game.head_under(g) && playing { "DROWNING" } else { "" })
+    rig = false
+    for m in g.machines {
+        if m.kind == MachineKind.Rig && m.health > 0 { rig = true }
+    }
+    show(a.boss, rig && g.gate_open && playing)
+}
+
+refresh_results(a: *App, g: *Game) {
+    m = world.mission_at(a.campaign, g.mission)
+    say(a, L_R_HEAD, "${m.name}  -  MISSION COMPLETE")
+    say(a, L_R_OUTCOME, m.outcome)
+    accuracy = if a.shots > 0 { (a.hits as float) / (a.shots as float) } else { 0.0 }
+    best = if a.progress.best[g.mission] > 0.0 { progress.format_time(a.progress.best[g.mission]) } else { "--" }
+    total = world.mission_cache_count(m)
+    caches = "${g.caches_found.len}/${total}"
+    if total > 0 && g.caches_found.len >= total { caches = "${caches}  ${m.upgrade_label}" }
+    rows = "TIME                ${progress.format_time(a.elapsed)}${if a.record { "  NEW BEST" } else { "" }}\n"
+    rows = "${rows}BEST                ${best}\n"
+    rows = "${rows}SALVAGE CACHES      ${caches}\n"
+    rows = "${rows}MACHINES DESTROYED  ${a.kills}\n"
+    rows = "${rows}ACCURACY            ${math.round(100.0 * accuracy) as int}%\n"
+    rows = "${rows}SIGNAL LOSSES       ${a.deaths}\n"
+    rows = "${rows}RATING              ${progress.run_rank(a.elapsed, a.deaths, accuracy)}"
+    say(a, L_R_TABLE, rows)
+    next = g.mission + 1
+    say(a, L_R_NEXT, if next < world.mission_count(a.campaign) && world.mission_playable(a.campaign, next) { "ENTER  NEXT MISSION" } else { "ENTER  CONTINUE" })
+    say(a, L_R_EPILOGUE, m.epilogue)
+}
+
+// ------------------------------------------------------------ the HUD's shapes
+
+rect(a: *App, x: float, y: float, w: float, h: float, c: float[], alpha: float) {
+    canvas_fill_rect(a.canvas, x, y, w, h, c[0], c[1], c[2], alpha)
+}
+
+// Five squares on a ring round the crosshair, toward the world point X Z.
+marker(a: *App, g: *Game, x: float, z: float, c: float[], alpha: float, radius: float) {
+    dx = x - g.x
+    dz = z - g.z
+    right = dx * math.cos(g.yaw) + dz * math.sin(g.yaw)
+    fwd = dx * math.sin(g.yaw) - dz * math.cos(g.yaw)
+    ang = math.atan2(right, fwd)
+    cx = a.w / 2.0
+    cy = a.h / 2.0
+    for i in 0..5 {
+        k = math.abs_float((i - 2) as float)
+        an = ang + 0.06 * ((i - 2) as float)
+        r = radius - 3.0 * k
+        rect(a, cx + r * math.sin(an) - 3.0, cy - r * math.cos(an) - 3.0, 6.0, 6.0, c, alpha * (1.0 - 0.15 * k))
+    }
+}
+
+draw_hud(a: *App) {
+    canvas_clear(a.canvas)
+    g = a.game
+    fade = math.max_float(a.fade, if g != null { game.transit_fade(g) } else { 0.0 })
+    if a.screen != Screen.Play && a.screen != Screen.Paused {
+        canvas_redraw(a.canvas)
+        return
+    }
+    t = g.time
+    W = a.w
+    H = a.h
+    if game.head_under(g) {
+        k = math.min_float(1.0, 3.0 * g.drowning)
+        canvas_fill_rect(a.canvas, 0.0, 0.0, W, H, 0.03, 0.16, 0.18, 0.72 * k)
+    }
+    dmg = math.min_float(1.0, 0.7 * g.damage_time + (if g.health > 0 && g.health < 35 { 0.35 * (1.0 + math.sin(6.0 * t)) } else { 0.0 }))
+    if dmg > 0.01 {
+        e = 60.0
+        canvas_fill_rect(a.canvas, 0.0, 0.0, W, e, 0.55, 0.02, 0.03, 0.5 * dmg)
+        canvas_fill_rect(a.canvas, 0.0, H - e, W, e, 0.55, 0.02, 0.03, 0.5 * dmg)
+        canvas_fill_rect(a.canvas, 0.0, 0.0, e, H, 0.55, 0.02, 0.03, 0.5 * dmg)
+        canvas_fill_rect(a.canvas, W - e, 0.0, e, H, 0.55, 0.02, 0.03, 0.5 * dmg)
+    }
+    if g.status == Status.Playing && a.screen == Screen.Play {
+        // The crosshair, opening with recoil and closing while aiming.
+        gap = math.round(4.0 + 7.0 * (1.0 - g.aim) + 40.0 * g.flash_time + (if g.weapon == Weapon.Scatter { 8.0 } else { 0.0 }))
+        al = 0.9 - 0.55 * g.aim
+        col = if g.hit_time > 0.0 { RED } else { WHITE }
+        cx = math.round(W / 2.0)
+        cy = math.round(H / 2.0)
+        rect(a, cx - 1.0, cy - 1.0, 2.0, 2.0, col, al)
+        rect(a, cx - gap - 8.0, cy, 8.0, 1.0, col, al)
+        rect(a, cx + gap, cy, 8.0, 1.0, col, al)
+        rect(a, cx, cy - gap - 8.0, 1.0, 8.0, col, al)
+        rect(a, cx, cy + gap, 1.0, 8.0, col, al)
+        if g.hit_time > 0.0 || g.crit_time > 0.0 {
+            crit = g.crit_time > 0.0
+            size = if crit { 3.0 } else { 2.0 }
+            far = if crit { 17 } else { 12 }
+            hc = if crit { AMBER } else { WHITE }
+            ha = if crit { math.min_float(1.0, g.crit_time / 0.12) } else { g.hit_time / 0.12 }
+            for i in 6..far {
+                d = i as float
+                rect(a, cx + d, cy + d, size, size, hc, ha)
+                rect(a, cx - d - size, cy + d, size, size, hc, ha)
+                rect(a, cx + d, cy - d - size, size, size, hc, ha)
+                rect(a, cx - d - size, cy - d - size, size, size, hc, ha)
+            }
+        }
+        if g.kill_time > 0.0 {
+            k = g.kill_time / 0.4
+            near = math.round(10.0 + 14.0 * (1.0 - k)) as int
+            for i in near..(near + 10) {
+                d = i as float
+                rect(a, cx + d, cy + d, 3.0, 3.0, RED, k)
+                rect(a, cx - d - 3.0, cy + d, 3.0, 3.0, RED, k)
+                rect(a, cx + d, cy - d - 3.0, 3.0, 3.0, RED, k)
+                rect(a, cx - d - 3.0, cy - d - 3.0, 3.0, 3.0, RED, k)
+            }
+        }
+        // Threats: the last machines, a strike coming, crawlers close by.
+        if g.gate_open {
+            holding = game.holding_machines(g)
+            for i in 0..g.machines.len {
+                m = &g.machines[i]
+                if !game.machine_active(g, m) { continue }
+                if holding <= 2 && m.kind != MachineKind.Eel { marker(a, g, m.x, m.z, TEAL, 0.35 + 0.2 * math.sin(3.0 * t), 120.0) }
+                if m.charging || m.mode == Mode.Windup {
+                    marker(a, g, m.x, m.z, RED, 0.95, 70.0)
+                } else if m.kind == MachineKind.Crawler || m.kind == MachineKind.Skitter {
+                    d = math.sqrt((m.x - g.x) * (m.x - g.x) + (m.z - g.z) * (m.z - g.z))
+                    if d < 8.0 { marker(a, g, m.x, m.z, AMBER, 0.8 * (1.0 - d / 8.0), 80.0) }
+                }
+            }
+        }
+        if g.damage_time > 0.0 { marker(a, g, g.damage_x, g.damage_z, RED, math.min_float(1.0, g.damage_time), 110.0) }
+        if game.wave_incoming(g) { marker(a, g, g.x - 100.0 * g.wave_dir, g.z, BLUE, 0.55 + 0.45 * math.sin(12.0 * t), 95.0) }
+        // The reload's progress.
+        if g.reload_time > 0.0 {
+            k = 1.0 - g.reload_time / game.reload_duration(g.weapon, g)
+            rect(a, cx - 60.0, cy + 44.0, 120.0, 2.0, [0.12, 0.16, 0.18], 0.8)
+            rect(a, cx - 60.0, cy + 44.0, 120.0 * k, 2.0, AMBER, 0.9)
+        }
+        // The boss bar: the rig's three coolant cores.
+        for m in g.machines {
+            if m.kind == MachineKind.Rig && m.health > 0 {
+                bw = 360.0
+                bx = (W - bw) / 2.0
+                seg = (bw - 8.0) / 3.0
+                for i in 0..3 {
+                    x = bx + (i as float) * (seg + 4.0)
+                    rect(a, x, 96.0, seg, 6.0, [0.15, 0.1, 0.1], 0.9)
+                    rect(a, x, 96.0, seg * (m.cores[i] as float) / 6.0, 6.0, AMBER, 0.95)
+                }
+            }
+        }
+    }
+    // Integrity segments and the water gauge under their words.
+    bx = 24.0
+    by = H - 30.0
+    for i in 0..10 {
+        f = math.max_float(0.0, math.min_float(1.0, (g.health as float) / 10.0 - (i as float)))
+        rect(a, bx + 16.0 * (i as float), by, 14.0, 6.0, [0.2, 0.24, 0.26], 0.9)
+        rect(a, bx + 16.0 * (i as float), by, 14.0 * f, 6.0, if g.health < 35 { RED } else { TEAL }, 0.95)
+    }
+    wc = if g.pumping > 0.0 { TEAL } else if g.flood > 0.9 || game.head_under(g) { RED } else { BLUE }
+    rect(a, bx, by - 64.0, 160.0, 4.0, [0.12, 0.16, 0.18], 0.8)
+    rect(a, bx, by - 64.0, 160.0 * math.min_float(1.0, g.flood / 1.4), 4.0, wc, 0.95)
+    rect(a, bx + 80.0, by - 68.0, 1.0, 8.0, DIM, 0.9)
+    rect(a, bx + 158.0, by - 68.0, 2.0, 8.0, RED, 0.9)
+    // A pip per round in the magazine.
+    mag = game.magazine_size(g.weapon, g)
+    loaded = game.loaded_rounds(g)
+    for i in 0..mag {
+        x = W - 30.0 - 6.0 * (i as float)
+        rect(a, x, H - 22.0, 4.0, 8.0, if i < loaded { AMBER } else { [0.3, 0.3, 0.3] }, 0.9)
+    }
+    if fade > 0.001 { canvas_fill_rect(a.canvas, 0.0, 0.0, W, H, 0.0, 0.0, 0.0, fade) }
+    canvas_redraw(a.canvas)
+}
+
+// Lay the HUD's blocks out for a window of W x H points.
+layout(a: *App) {
+    W = a.w as int
+    H = a.h as int
+    for box in [a.title_box, a.missions_box, a.briefing_box, a.pause_box, a.lost_box, a.results_box, a.credits_box] {
+        zstack_place(box, 0, 0)
+        set_width(box, W)
+        set_height(box, H)
+    }
+    zstack_place(a.hud_box, 0, 0)
+    set_width(a.hud_box, W)
+    set_height(a.hud_box, H)
+    zstack_place(a.top_left, 14, 14)
+    zstack_place(a.boss, W / 2 - 150, 70)
+    set_width(a.upper, W)
+    zstack_place(a.upper, 0, H / 5)
+    set_width(a.centre, W)
+    zstack_place(a.centre, 0, H / 2 + 50)
+    zstack_place(a.bottom_left, 14, H - 130)
+    set_width(a.bottom_right, 210)
+    zstack_place(a.bottom_right, W - 224, H - 140)
+    for id in [L_WARNING, L_INTRO, L_NOTICE, L_CHECKPOINT, L_DROWNING, L_RELOAD, L_PROMPT, L_PICKUP, L_LOG] {
+        set_width(a.lines[id].w, W)
+        text_anchor(a.lines[id].w, "middle")
+    }
+    for id in [L_WEAPON, L_AMMO, L_RESERVE] {
+        set_width(a.lines[id].w, 190)
+        text_anchor(a.lines[id].w, "end")
+    }
+}
+
+// ------------------------------------------------------------ the 3D view
+
+realize(a: *App) {
+    r = gl.renderer_new()
+    bk = gl.backend(r)
+    if !core.backend_init(&bk, null, a.px_w, a.px_h) {
+        println("low-water: the OpenGL renderer would not start")
+        return
+    }
+    a.renderer = r as ptr
+    dir = cache_dir()
+    a.view = view.view_new(r as ptr, a.px_w, a.px_h, "${dir}/textures")
+    view.view_resize(a.view, a.px_w, a.px_h)
+}
+
+render(a: *App) {
+    if a.view == null { return }
+    g = a.game
+    title = a.screen != Screen.Play && a.screen != Screen.Paused
+    if title { g = a.title_game }
+    view.set_title_mode(a.view, title)
+    dt = if a.screen == Screen.Paused { 0.0 } else { a.frame_dt }
+    if title {
+        game.step(g, 0.0, game.controls())
+    }
+    view.view_frame(a.view, g, dt, a.mouse_x, a.mouse_y)
+    bk = gl.backend(a.renderer as *GLRenderer)
+    core.backend_render(&bk, view.view_camera(a.view), a.view.sun)
+}
+
+cache_dir() -> string {
+    base = os_getenv("XDG_CACHE_HOME")
+    if base == null || string.length(base) == 0 {
+        home = os_getenv("HOME")
+        if home == null { home = "/tmp" }
+        base = "${home}/.cache"
+    }
+    return "${base}/low-water"
+}
+
+music_dir() -> string {
+    env = os_getenv("LOW_WATER_MUSIC")
+    if env != null { return env }
+    // Beside the executable's checkout: ae/build/low-water -> assets/music.
+    exe = os.argv0()
+    dir = fs.path_dirname(exe)
+    candidate = "${dir}/../../assets/music"
+    if fs.exists("${candidate}/title.wav") == 1 { return candidate }
+    if fs.exists("assets/music/title.wav") == 1 { return "assets/music" }
+    if fs.exists("../assets/music/title.wav") == 1 { return "../assets/music" }
+    return ""
+}
+
+// ------------------------------------------------------------ the window
+
+usage() {
+    println("Usage: low-water [--mission N] [--sector N] [--smoke] [--playtest] [--version] [--help]")
+    println("  --mission N   start at mission N (1-4); with --smoke, drive only that mission")
+    println("  --sector N    start straight in sector N of the mission (no records are saved)")
+    println("  --smoke       the autopilot plays every mission (or --mission N) to victory")
+    println("  --playtest    print sector splits and the run's outcome")
+    println("  --version     print the version")
+}
+
+main() {
+    a = heap.new(App)
+    a.campaign = levels.low_water()
+    a.lines = make([]Line, LINES)
+    a.start_mission = -1
+    a.frame_dt = 1.0 / 60.0
+    argc = os.args_count()
+    i = 1
+    while i < argc {
+        arg = os.args_get(i)
+        if arg == "--version" {
+            println("low-water ${VERSION}")
+            return
+        } else if arg == "--help" {
+            usage()
+            return
+        } else if arg == "--smoke" {
+            a.smoke = true
+        } else if arg == "--playtest" {
+            a.playtest = true
+        } else if (arg == "--mission" || arg == "--sector") && i + 1 < argc {
+            n, err = string.to_int(os.args_get(i + 1))
+            if err != "" || n < 1 {
+                println("low-water: ${arg} needs a number from 1")
+                exit(2)
+            }
+            if arg == "--mission" { a.start_mission = n - 1 } else { a.start_sector = n - 1 }
+            i = i + 1
+        } else if arg != "" && string.substring(arg, 0, 1) == "-" {
+            println("low-water: unknown option ${arg}")
+            usage()
+            exit(2)
+        }
+        i = i + 1
+    }
+    // Automated runs and runs started mid-mission keep no record.
+    if a.smoke || a.start_sector > 0 {
+        a.progress = progress.progress_new()
+    } else {
+        a.progress = progress.load(progress.default_path())
+    }
+    a.mixer = sound.mixer_new(music_dir())
+    if os_getenv("LOW_WATER_SILENT") == null && os_getenv("AETHER_UI_HEADLESS") == null { _d = sound.open_device(a.mixer) }
+    apply_volumes(a)
+    a.title_game = title_game(a.campaign)
+    a.game = a.title_game
+    if a.smoke || a.start_sector > 0 || a.start_mission >= 0 {
+        a.mission = math.max_int(0, a.start_mission)
+        start_mission(a)
+    } else {
+        enter(a, Screen.Title)
+    }
+    a.px_w = WIDTH
+    a.px_h = HEIGHT
+    a.w = WIDTH as float
+    a.h = HEIGHT as float
+
+    window("Low Water", WIDTH, HEIGHT) {
+        a.stage = zstack() {
+            a.gpu = gpuview_create(WIDTH, HEIGHT)
+            fill_width(gpuview_widget(a.gpu))
+            fill_height(gpuview_widget(a.gpu))
+            _l = a11y_label(gpuview_widget(a.gpu), "sector view")
+            gpuview_on_realize(a.gpu) callback { realize(a) }
+            gpuview_on_resize(a.gpu) callback |w: int, h: int| {
+                a.px_w = w
+                a.px_h = h
+                if a.view != null { view.view_resize(a.view, w, h) }
+            }
+            gpuview_on_render(a.gpu) callback |_dt: float| { render(a) }
+
+            a.hud_box = build_hud(a)
+            a.title_box = build_title(a)
+            a.missions_box = build_missions(a)
+            a.briefing_box = build_briefing(a)
+            a.pause_box = build_pause(a)
+            a.lost_box = build_lost(a)
+            a.results_box = build_results(a)
+            a.credits_box = build_credits(a)
+
+            // The canvas over everything: input, and the HUD's shapes.
+            a.canvas = canvas_create(WIDTH, HEIGHT)
+            fill_width(canvas_widget(a.canvas))
+            fill_height(canvas_widget(a.canvas))
+            canvas_on_key(a.canvas) callback |k: string, _m: int| { key_down(a, k) }
+            canvas_on_key_release(a.canvas) callback |k: string| { key_up(a, k) }
+            canvas_on_move(a.canvas) callback |x: float, y: float| {
+                if a.have_mouse {
+                    a.mouse_x = a.mouse_x + (x - a.last_mx)
+                    a.mouse_y = a.mouse_y + (y - a.last_my)
+                }
+                a.last_mx = x
+                a.last_my = y
+                a.have_mouse = true
+            }
+            canvas_on_click(a.canvas) callback |_x: float, _y: float| {
+                a.firing = true
+                a.pressed.push("click")
+            }
+            canvas_on_release(a.canvas) callback |_x: float, _y: float| { a.firing = false }
+            canvas_on_right_click(a.canvas) callback |_x: float, _y: float| { a.aim = !a.aim }
+            canvas_on_scroll(a.canvas) callback |_dx: float, dy: float| {
+                if dy > 0.0 { a.wheel = -1 } else if dy < 0.0 { a.wheel = 1 }
+            }
+            canvas_on_resize(a.canvas) callback |w: float, h: float| {
+                a.w = w
+                a.h = h
+                layout(a)
+            }
+        }
+        fill_width(a.stage)
+        fill_height(a.stage)
+        // aether-ui#: a zstack does not fill its window on AppKit (GAPS.md).
+        set_height(a.stage, HEIGHT)
+        layout(a)
+        on_frame() callback |t: float| {
+            dt = t - a.last_t
+            if a.last_t == 0.0 || dt <= 0.0 { dt = 1.0 / 60.0 }
+            a.last_t = t
+            a.frame_dt = math.min_float(0.05, dt)
+            if a.smoke { a.frame_dt = 1.0 / 60.0 }
+            a.frames = a.frames + 1
+            cue = match a.screen {
+                Title -> Cue.Title
+                Missions -> Cue.Title
+                Briefing -> Cue.Title
+                Credits -> Cue.Victory
+                Paused -> Cue.Paused
+                Play -> Cue.Mission
+            }
+            sound.set_cue(a.mixer, cue)
+            sound.set_paused(a.mixer, a.screen == Screen.Paused)
+            update(a, a.frame_dt)
+            listener = a.game
+            if a.screen != Screen.Play && a.screen != Screen.Paused { listener = a.title_game }
+            sound.pump(a.mixer, listener)
+            refresh_text(a)
+            draw_hud(a)
+            gpuview_request_render(a.gpu)
+        }
+        if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222) }
+    }
+}

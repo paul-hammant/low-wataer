@@ -1,0 +1,746 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Low Water's world: the boxes a sector is built of, its machines, and the
+// campaign they make, written as a DSL with scope.
+//
+// The Lisp original wrote each sector as a quoted list handed to
+// SECTOR-FROM-MAP: the ASCII map, two route lists and keyword arguments. Here a
+// sector is a block, and what it holds is said inside it, where it lives:
+//
+//     campaign() {
+//         mission("INTAKE STATION", "M1") {
+//             goal("OPEN THE EVACUATION CHANNEL")
+//             sector("FILTER HALL") {
+//                 objective("FIND THE FILTER BYPASS")
+//                 map() {
+//                     row("###########")
+//                     ...
+//                 }
+//                 panel_route() { at(7, 9)  at(8, 6) }
+//                 ceiling(1, 1, 9, 4, 6.4)
+//                 log("SHIFT LOG 01:52  -  SURGE ALARM.")
+//             }
+//         }
+//     }
+//
+// Every word takes the block it is written in as its hidden first parameter
+// (Aether's `_ctx`). `campaign` is a builder: its block runs first, filling
+// the campaign, and only then does it read each sector's map into walls,
+// machines and controls -- the moment the Lisp's SECTOR-FROM-MAP ran.
+
+import std.math
+import std.string
+
+exports (
+    WorldBox, Machine, Pt, RoutePt, SetPiece, Sector, Mission, Campaign,
+    MachineKind, Mode, SetPieceKind,
+    UPGRADE_MAGAZINE, UPGRADE_CHOKE, UPGRADE_QUICK_RELOAD, UPGRADE_PLATING,
+    ROOM_HEIGHT, LOW_CEILING, WALKWAY_MATERIAL, STEP_HEIGHT, HIDDEN_MATERIAL,
+    LOCK_FULL, FLOAT_DEPTH, PARAPET_MATERIAL, PI,
+    box, wbox_top, overlaps, ray_box, tile_point, theme_wall_material, open_sky,
+    machine_height, machine_new, ceiling_height, set_piece, has_set_piece,
+    campaign, mission, sector, map, row, panel_route, exit_route, at, use_at,
+    ceiling, crew_log, briefing, goal, outcome, epilogue, final_prompt, upgrade,
+    scatter_sector, harpoon_sector, flood_rates, rate, no_pumps, flood_cap,
+    objective, approach, prompt, theme, burst_main, sluice_wheel, tide_line, lockers,
+    wall, gate_box, floor_box, water_box, marker_box, start_at, panel_at, exit_at,
+    crawler, sentinel, health, attack_time,
+    mission_at, sector_at, mission_count, sector_count, mission_playable,
+    mission_cache_count
+)
+
+const PI = 3.14159265358979
+
+// The permanent upgrades, one bit each, earned from a mission's salvage caches.
+const UPGRADE_MAGAZINE = 1       // extended carbine magazine
+const UPGRADE_CHOKE = 2          // scattergun choke
+const UPGRADE_QUICK_RELOAD = 4
+const UPGRADE_PLATING = 8        // armour plating
+const ROOM_HEIGHT = 3.2          // wall height, and the ceiling over most of a sector
+const LOW_CEILING = 2.4          // a crawlway ceiling: clear of a jump from the floor, no more
+const WALKWAY_MATERIAL = 38      // platforms and stairs: a top within a step can be walked onto
+const STEP_HEIGHT = 0.45
+const HIDDEN_MATERIAL = 30       // collision for something drawn by its own code
+const LOCK_FULL = 1.22           // lock water when flooded: just over a 1.2 m walkway
+const FLOAT_DEPTH = 0.45         // how deep a swimmer floats below the lock surface
+const PARAPET_MATERIAL = 23
+
+enum MachineKind { Crawler, Sentinel, Skitter, Warden, Eel, Drone, Rig }
+enum Mode { Idle, Windup, Pounce, Recover, Vent, Strike, Dive }
+enum SetPieceKind { BurstMain, SluiceWheel, TideLine, Lockers }
+
+struct WorldBox {
+    x: float
+    y: float
+    z: float
+    width: float
+    height: float
+    depth: float
+    material: int
+}
+
+struct Pt {
+    x: float
+    z: float
+}
+
+// A route point: a tile, or a tile where a control is worked (`use_at`).
+struct RoutePt {
+    x: float
+    z: float
+    use: bool
+}
+
+struct SetPiece {
+    kind: SetPieceKind
+    placed: bool
+    x: float
+    z: float
+}
+
+struct Machine {
+    kind: MachineKind
+    x: float
+    z: float
+    health: int
+    attack_time: float
+    warning_time: float
+    charging: bool
+    // Presentation: facing, hit flash, time since destruction, gait.
+    yaw: float
+    hit_time: float
+    dead_time: float
+    stride: float
+    step_time: float
+    charge_x: float
+    charge_z: float
+    // Behaviour. DELAY keeps an ambusher dormant until the gate has been open
+    // that long; PHASE desynchronises weaving.
+    mode: Mode
+    mode_time: float
+    delay: float
+    phase: float
+    emerged: bool
+    alert: bool
+    has_waypoint: bool
+    waypoint_x: float
+    waypoint_z: float
+    repath: float
+    drown: float
+    // Sentinels: the heading a head sweeps about while it cannot see the runner.
+    has_watch: bool
+    watch: float
+    // Eels: recent head positions (newest first), x z pairs, and head height.
+    trail: float[36]
+    trail_n: int
+    lift: float
+    // The rig: its three coolant cores, the core a round last struck (-1:
+    // none), the angle of its sweeping beam.
+    cores: int[3]
+    struck: int
+    angle: float
+}
+
+struct Sector {
+    label: string
+    objective: string
+    approach: string
+    prompt: string
+    theme: int
+    walls: WorldBox[]
+    gate: WorldBox
+    floor: WorldBox
+    water: WorldBox[]
+    markers: WorldBox[]
+    fittings: WorldBox[]
+    start: Pt
+    panel: Pt
+    exit: Pt
+    machines: Machine[]
+    panel_route: RoutePt[]
+    exit_route: RoutePt[]
+    reserves: Machine[]
+    breakers: Pt[]
+    locks: WorldBox[]
+    has_valve: bool
+    valve: Pt
+    lock_doors: WorldBox[]
+    has_terminal: bool
+    terminal: Pt
+    log: string[]
+    caches: Pt[]
+    // Ceiling height over each tile, row-major, 0 under solid wall; empty
+    // where the sector has the one ceiling on top of its walls.
+    ceilings: float[]
+    rows: int
+    columns: int
+    set_pieces: SetPiece[]
+    // The wall faces behind the exit and the start: the face point and the
+    // unit normal back into the room (sector-hatch).
+    exit_face: float[4]
+    entry_face: float[4]
+    // While building: the map's rows, the ceiling regions, and the route the
+    // next `at` goes to (0 panel, 1 exit).
+    map_rows: string[]
+    regions: float[]
+    routing: int
+    from_map: bool
+}
+
+struct Mission {
+    name: string
+    code: string
+    briefing: string[]
+    goal: string
+    outcome: string
+    epilogue: string
+    sectors: ptr[]
+    flood_rates: float[]
+    scatter_sector: int
+    harpoon_sector: int
+    pumps: bool
+    flood_cap: float
+    final_prompt: string
+    upgrade: int
+    upgrade_label: string
+}
+
+struct Campaign {
+    missions: ptr[]
+}
+
+// ------------------------------------------------------------ geometry
+
+box(x: float, y: float, z: float, width: float, height: float, depth: float, material: int) -> WorldBox {
+    return WorldBox { x: x, y: y, z: z, width: width, height: height, depth: depth, material: material }
+}
+
+wbox_top(b: WorldBox) -> float { return b.y + 0.5 * b.height }
+
+overlaps(x: float, z: float, radius: float, b: WorldBox) -> bool {
+    return math.abs_float(x - b.x) < radius + b.width / 2.0 &&
+        math.abs_float(z - b.z) < radius + b.depth / 2.0
+}
+
+// The distance along the ray to where it enters B, or -1 if it misses within LIMIT.
+ray_box(x: float, y: float, z: float, dx: float, dy: float, dz: float, b: WorldBox, limit: float) -> float {
+    near = 0.0
+    far = limit
+    origins = [x, y, z]
+    dirs = [dx, dy, dz]
+    centres = [b.x, b.y, b.z]
+    widths = [b.width, b.height, b.depth]
+    for axis in 0..3 {
+        half = widths[axis] * 0.5
+        lo = centres[axis] - half
+        hi = centres[axis] + half
+        if math.abs_float(dirs[axis]) < 0.000001 {
+            if origins[axis] < lo || origins[axis] > hi { return -1.0 }
+        } else {
+            a = (lo - origins[axis]) / dirs[axis]
+            c = (hi - origins[axis]) / dirs[axis]
+            near = math.max_float(near, math.min_float(a, c))
+            far = math.min_float(far, math.max_float(a, c))
+            if near > far { return -1.0 }
+        }
+    }
+    return near
+}
+
+tile_point(column: int, r: int) -> Pt {
+    return Pt { x: 3.0 * (column as float), z: -3.0 * (r as float) }
+}
+
+const WALL_MATERIALS[] = [8, 9, 10, 11, 8, 32, 1, 39]
+
+theme_wall_material(t: int) -> int { return WALL_MATERIALS[t] }
+
+// The storm deck's sectors are out on the barrier crest, under the sky.
+open_sky(s: *Sector) -> bool { return s.theme == 6 }
+
+machine_height(m: *Machine) -> float {
+    return match m.kind {
+        Crawler -> 1.25
+        Sentinel -> 2.0
+        Skitter -> 0.56
+        Warden -> 1.9
+        Eel -> 0.4
+        Drone -> 0.5
+        Rig -> 2.9
+    }
+}
+
+machine_new(kind: MachineKind, x: float, z: float, hp: int) -> Machine {
+    return Machine { kind: kind, x: x, z: z, health: hp, struck: -1 }
+}
+
+// The ceiling over X Z, or 0 where the sector has no ceiling map or X Z is in a wall.
+ceiling_height(s: *Sector, x: float, z: float) -> float {
+    if s.ceilings.len == 0 { return 0.0 }
+    r = math.round(z / -3.0) as int
+    c = math.round(x / 3.0) as int
+    if r < 0 || c < 0 || r >= s.rows || c >= s.columns { return 0.0 }
+    return s.ceilings[r * s.columns + c]
+}
+
+has_set_piece(s: *Sector, kind: SetPieceKind) -> bool {
+    for p in s.set_pieces {
+        if p.kind == kind { return true }
+    }
+    return false
+}
+
+// SECTOR's set piece of KIND (placed false when it has none, or it is in no one place).
+set_piece(s: *Sector, kind: SetPieceKind) -> SetPiece {
+    for p in s.set_pieces {
+        if p.kind == kind { return p }
+    }
+    return SetPiece { kind: kind, placed: false }
+}
+
+// ------------------------------------------------------------ the campaign as data
+
+mission_at(c: *Campaign, i: int) -> *Mission { return c.missions[i] as *Mission }
+mission_count(c: *Campaign) -> int { return c.missions.len }
+sector_at(m: *Mission, i: int) -> *Sector { return m.sectors[i] as *Sector }
+sector_count(m: *Mission) -> int { return m.sectors.len }
+
+mission_playable(c: *Campaign, i: int) -> bool {
+    return i >= 0 && i < c.missions.len && mission_at(c, i).sectors.len > 0
+}
+
+mission_cache_count(m: *Mission) -> int {
+    n = 0
+    for sp in m.sectors { n = n + (sp as *Sector).caches.len }
+    return n
+}
+
+// ------------------------------------------------------------ the DSL
+
+campaign_new() -> ptr { return heap.new(Campaign) as ptr }
+
+// The campaign: its block declares the missions and their sectors, then each
+// sector drawn as a map is read into its parts.
+builder campaign() : *Campaign with campaign_new {
+    c = _builder as *Campaign
+    for mp in c.missions {
+        for sp in (mp as *Mission).sectors {
+            finish_sector(sp as *Sector)
+        }
+    }
+    return c
+}
+
+mission(_ctx: ptr, name: string, code: string) -> *Mission {
+    m = heap.new(Mission)
+    m.name = name
+    m.code = code
+    m.scatter_sector = -1
+    m.harpoon_sector = -1
+    m.pumps = true
+    m.flood_cap = 1.7
+    m.final_prompt = "OPEN CHANNEL"
+    for r in [0.010, 0.011, 0.012, 0.013, 0.014, 0.016] { m.flood_rates.push(r) }
+    m.upgrade_label = "EXTENDED CARBINE MAGAZINE"
+    o = _ctx as *Campaign
+    o.missions.push(m as ptr)
+    return m
+}
+
+briefing(_ctx: ptr, line: string) {
+    o = _ctx as *Mission
+    o.briefing.push(line)
+}
+goal(_ctx: ptr, text: string) { (_ctx as *Mission).goal = text }
+outcome(_ctx: ptr, text: string) { (_ctx as *Mission).outcome = text }
+epilogue(_ctx: ptr, text: string) { (_ctx as *Mission).epilogue = text }
+final_prompt(_ctx: ptr, text: string) { (_ctx as *Mission).final_prompt = text }
+scatter_sector(_ctx: ptr, i: int) { (_ctx as *Mission).scatter_sector = i }
+harpoon_sector(_ctx: ptr, i: int) { (_ctx as *Mission).harpoon_sector = i }
+no_pumps(_ctx: ptr) { (_ctx as *Mission).pumps = false }
+flood_cap(_ctx: ptr, metres: float) { (_ctx as *Mission).flood_cap = metres }
+
+// The permanent upgrade for finding every salvage cache in the mission.
+upgrade(_ctx: ptr, which: int, label: string) {
+    m = _ctx as *Mission
+    m.upgrade = which
+    m.upgrade_label = label
+}
+
+// Surge rise in metres a second, one `rate` per sector.
+flood_rates(_ctx: @into ptr) -> *Mission {
+    m = _ctx as *Mission
+    m.flood_rates = make([]float, 0)
+    return m
+}
+rate(_ctx: ptr, metres: float) {
+    o = _ctx as *Mission
+    o.flood_rates.push(metres)
+}
+
+sector(_ctx: ptr, label: string) -> *Sector {
+    s = heap.new(Sector)
+    s.label = label
+    s.theme = 1
+    o = _ctx as *Mission
+    o.sectors.push(s as ptr)
+    return s
+}
+
+objective(_ctx: ptr, text: string) { (_ctx as *Sector).objective = text }
+approach(_ctx: ptr, text: string) { (_ctx as *Sector).approach = text }
+prompt(_ctx: ptr, text: string) { (_ctx as *Sector).prompt = "E  ${text}" }
+theme(_ctx: ptr, t: int) { (_ctx as *Sector).theme = t }
+crew_log(_ctx: ptr, line: string) {
+    o = _ctx as *Sector
+    o.log.push(line)
+}
+
+// The sector drawn as rows of tiles, three metres each, row 0 to the north.
+map(_ctx: @into ptr) -> *Sector {
+    s = _ctx as *Sector
+    s.from_map = true
+    return s
+}
+row(_ctx: ptr, text: string) {
+    o = _ctx as *Sector
+    o.map_rows.push(text)
+}
+
+// The routes the autopilot (and a newcomer) follow: to the main control, then
+// from the gate to the exit. Each `at` is a tile; `use_at` works a control there.
+panel_route(_ctx: @into ptr) -> *Sector {
+    s = _ctx as *Sector
+    s.routing = 0
+    return s
+}
+exit_route(_ctx: @into ptr) -> *Sector {
+    s = _ctx as *Sector
+    s.routing = 1
+    return s
+}
+at(_ctx: ptr, column: int, r: int) { add_route(_ctx as *Sector, column, r, false) }
+use_at(_ctx: ptr, column: int, r: int) { add_route(_ctx as *Sector, column, r, true) }
+
+add_route(s: *Sector, column: int, r: int, use: bool) {
+    p = tile_point(column, r)
+    point = RoutePt { x: p.x, z: p.z, use: use }
+    if s.routing == 0 { s.panel_route.push(point) } else { s.exit_route.push(point) }
+}
+
+// A region of tiles whose ceiling is raised (a tall bay) or lowered (a crawlway).
+ceiling(_ctx: ptr, column: int, r: int, columns: int, rows: int, height: float) {
+    s = _ctx as *Sector
+    s.regions.push(column as float)
+    s.regions.push(r as float)
+    s.regions.push(columns as float)
+    s.regions.push(rows as float)
+    s.regions.push(height)
+}
+
+// Signature set pieces.
+burst_main(_ctx: ptr, column: int, r: int) { place_piece(_ctx as *Sector, SetPieceKind.BurstMain, column, r, true) }
+sluice_wheel(_ctx: ptr, column: int, r: int) { place_piece(_ctx as *Sector, SetPieceKind.SluiceWheel, column, r, true) }
+tide_line(_ctx: ptr) { place_piece(_ctx as *Sector, SetPieceKind.TideLine, 0, 0, false) }
+lockers(_ctx: ptr, column: int, r: int) {
+    s = _ctx as *Sector
+    place_piece(s, SetPieceKind.Lockers, column, r, true)
+    // Collision for the crew lockers against the west wall of the tile: the
+    // standing row, and the one lying tipped over in front of it.
+    p = tile_point(column, r)
+    s.walls.push(box(p.x - 1.275, 0.95, p.z, 0.45, 1.9, 4.5, HIDDEN_MATERIAL))
+    s.walls.push(box(p.x, 0.25, p.z - 0.9, 1.9, 0.5, 0.9, HIDDEN_MATERIAL))
+}
+
+place_piece(s: *Sector, kind: SetPieceKind, column: int, r: int, placed: bool) {
+    p = tile_point(column, r)
+    s.set_pieces.push(SetPiece { kind: kind, placed: placed, x: p.x, z: p.z })
+}
+
+// A sector built box by box rather than from a map (the service lock).
+wall(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, material: int) {
+    o = _ctx as *Sector
+    o.walls.push(box(x, y, z, w, h, d, material))
+}
+gate_box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float) {
+    (_ctx as *Sector).gate = box(x, y, z, w, h, d, 3)
+}
+floor_box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float) {
+    (_ctx as *Sector).floor = box(x, y, z, w, h, d, 0)
+}
+water_box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float) {
+    o = _ctx as *Sector
+    o.water.push(box(x, y, z, w, h, d, 6))
+}
+marker_box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float) {
+    o = _ctx as *Sector
+    o.markers.push(box(x, y, z, w, h, d, 7))
+}
+start_at(_ctx: ptr, x: float, z: float) { (_ctx as *Sector).start = Pt { x: x, z: z } }
+panel_at(_ctx: ptr, x: float, z: float) { (_ctx as *Sector).panel = Pt { x: x, z: z } }
+exit_at(_ctx: ptr, x: float, z: float) { (_ctx as *Sector).exit = Pt { x: x, z: z } }
+
+// Machines placed by hand, configured in their own blocks:
+//     crawler(5.6, -8.1) { health(3) }
+crawler(_ctx: @into ptr, x: float, z: float) -> *Sector {
+    s = _ctx as *Sector
+    s.machines.push(machine_new(MachineKind.Crawler, x, z, 3))
+    return s
+}
+sentinel(_ctx: @into ptr, x: float, z: float) -> *Sector {
+    s = _ctx as *Sector
+    s.machines.push(machine_new(MachineKind.Sentinel, x, z, 6))
+    return s
+}
+health(_ctx: ptr, hp: int) {
+    s = _ctx as *Sector
+    s.machines[s.machines.len - 1].health = hp
+}
+attack_time(_ctx: ptr, seconds: float) {
+    s = _ctx as *Sector
+    s.machines[s.machines.len - 1].attack_time = seconds
+}
+
+// ------------------------------------------------------------ reading a map
+
+tile_at(s: *Sector, r: int, c: int) -> int {
+    if r < 0 || r >= s.map_rows.len { return 35 }       // '#'
+    line = s.map_rows[r]
+    if c < 0 || c >= string.length(line) { return 35 }
+    return line[c]
+}
+
+is_one_of(t: int, set: string) -> bool {
+    n = string.length(set)
+    for i in 0..n {
+        if set[i] == t { return true }
+    }
+    return false
+}
+
+push_machine(s: *Sector, kind: MachineKind, p: Pt, hp: int, phase: float) -> int {
+    m = machine_new(kind, p.x, p.z, hp)
+    m.phase = phase
+    s.machines.push(m)
+    return s.machines.len - 1
+}
+
+finish_sector(s: *Sector) {
+    if !s.from_map {
+        finish_faces(s)
+        return
+    }
+    rows = s.map_rows.len
+    columns = string.length(s.map_rows[0])
+    s.rows = rows
+    s.columns = columns
+    s.floor = box(1.5 * ((columns - 1) as float), -0.1, -1.5 * ((rows - 1) as float),
+                  3.0 * (columns as float), 0.2, 3.0 * (rows as float), 0)
+    has_start = false
+    has_panel = false
+    has_gate = false
+    has_exit = false
+    for r in 0..rows {
+        line = s.map_rows[r]
+        if string.length(line) != columns { panic("${s.label}: row ${r} is not ${columns} tiles") }
+        for c in 0..columns {
+            t = line[c]
+            p = tile_point(c, r)
+            x = p.x
+            z = p.z
+            rc = (r + c) as float
+            if t == 35 {                                         // # wall, merged along the row
+                if c == 0 || line[c - 1] != 35 {
+                    end = c
+                    while end < columns && line[end] == 35 { end = end + 1 }
+                    tiles = (end - c) as float
+                    s.walls.push(box(x + 1.5 * (tiles - 1.0), 1.6, z, 3.0 * tiles, 3.2, 3.0,
+                                     theme_wall_material(s.theme)))
+                }
+            } else if t == 37 {                                  // % parapet: chest-high, the sea beyond
+                s.walls.push(box(x, 0.6, z, 3.0, 1.2, 3.0, PARAPET_MATERIAL))
+            } else if t >= 49 && t <= 51 {                       // 1 2 3: walkway or stair, 0.4 m a digit
+                h = 0.4 * ((t - 48) as float)
+                s.walls.push(box(x, h / 2.0, z, 3.0, h, 3.0, WALKWAY_MATERIAL))
+            } else if t == 71 {                                  // G the gate
+                s.gate = box(x, 1.6, z, 3.0, 3.2, 3.0, 3)
+                has_gate = true
+            } else if t == 66 {                                  // B a block of cover
+                s.walls.push(box(x, 0.6, z, 1.9, 1.2, 1.6, 2))
+            } else if t == 126 || t == 119 {                     // ~ pool, w a pool with a skitter in it
+                s.water.push(box(x, 0.01, z, 3.0, 0.02, 3.0, 6))
+                if t == 119 {
+                    // A skitter waiting in the pool until the bed drains.
+                    i = push_machine(s, MachineKind.Skitter, p, 1, 1.7 * rc)
+                    s.machines[i].delay = 2.5 + 0.35 * (((r + c) % 4) as float)
+                }
+            } else if t == 43 {                                  // + floor marker, a fitting overhead
+                s.markers.push(box(x, 0.029, z, 0.26, 0.02, 0.63, 7))
+                if r % 2 == 0 {
+                    m = 5
+                    if s.theme == 2 { m = 12 }
+                    s.fittings.push(box(x, 2.96, z, 2.1, 0.13, 0.20, m))
+                }
+            } else if t == 76 {                                  // L lock chamber floor
+                s.locks.push(box(x, 0.0, z, 3.0, 0.02, 3.0, 29))
+            } else if t == 86 {                                  // V a valve outside its chamber
+                s.has_valve = true
+                s.valve = p
+            } else if t == 84 {                                  // T crew log terminal
+                s.has_terminal = true
+                s.terminal = p
+            } else if t == 36 {                                  // $ salvage cache
+                s.caches.push(p)
+            } else if t == 118 {                                 // v the valve, inside the chamber it floods
+                s.has_valve = true
+                s.valve = p
+                s.locks.push(box(x, 0.0, z, 3.0, 0.02, 3.0, 29))
+            } else if t == 68 {                                  // D lock gate: shut while the chamber holds water
+                s.lock_doors.push(box(x, 0.7, z, 3.0, 1.4, 3.0, 3))
+            } else if t == 83 {                                  // S start
+                s.start = p
+                has_start = true
+            } else if t == 80 {                                  // P the main control
+                s.panel = p
+                has_panel = true
+            } else if t == 81 {                                  // Q the main control, up on a 1.2 m walkway
+                s.panel = p
+                has_panel = true
+                s.walls.push(box(x, 0.6, z, 3.0, 1.2, 3.0, WALKWAY_MATERIAL))
+            } else if t == 88 {                                  // X the exit hatch
+                s.exit = p
+                has_exit = true
+            } else if t == 89 {                                  // Y the exit hatch, up on a 1.2 m walkway
+                s.exit = p
+                has_exit = true
+                s.walls.push(box(x, 0.6, z, 3.0, 1.2, 3.0, WALKWAY_MATERIAL))
+            } else if t == 75 {                                  // K a breaker
+                s.breakers.push(p)
+            } else if t == 114 {                                 // r a reserve crawler (the finale)
+                s.reserves.push(machine_new(MachineKind.Crawler, x, z, 4))
+            } else if t == 113 {                                 // q a reserve skitter
+                m = machine_new(MachineKind.Skitter, x, z, 1)
+                m.phase = 1.3 * rc
+                s.reserves.push(m)
+            } else if t == 82 {                                  // R the core's maintenance rig
+                i = push_machine(s, MachineKind.Rig, p, 18, 0.0)
+                s.machines[i].cores = [6, 6, 6]
+                s.machines[i].yaw = PI
+                s.machines[i].attack_time = 6.0
+                s.walls.push(box(x, 1.3, z, 2.5, 2.6, 2.5, HIDDEN_MATERIAL))
+            } else if t == 102 {                                 // f drone
+                i = push_machine(s, MachineKind.Drone, p, 2, 2.3 * rc)
+                s.machines[i].lift = 2.4
+            } else if t == 101 {                                 // e eel
+                _e = push_machine(s, MachineKind.Eel, p, 3, 1.9 * rc)
+            } else if t == 87 {                                  // W warden
+                i = push_machine(s, MachineKind.Warden, p, 8, 0.7 * rc)
+                s.machines[i].yaw = PI
+            } else if t == 99 {                                  // c crawler
+                _c = push_machine(s, MachineKind.Crawler, p, 4, 0.9 * rc)
+            } else if t == 97 {                                  // a crawler in ambush
+                i = push_machine(s, MachineKind.Crawler, p, 4, 0.9 * rc)
+                s.machines[i].delay = 3.0
+            } else if t == 100 {                                 // d skitter
+                _d = push_machine(s, MachineKind.Skitter, p, 1, 1.3 * rc)
+            } else if t == 115 {                                 // s sentinel
+                i = push_machine(s, MachineKind.Sentinel, p, 6, 1.1 * rc)
+                s.machines[i].attack_time = 0.4
+            }
+        }
+    }
+    if !(has_start && has_panel && has_gate && has_exit) {
+        panic("${s.label}: a sector needs S, P or Q, G and X or Y")
+    }
+    if s.locks.len > 0 {
+        // One chamber: the rectangle spanned by its tiles.
+        x0 = s.locks[0].x
+        x1 = x0
+        z0 = s.locks[0].z
+        z1 = z0
+        for l in s.locks {
+            x0 = math.min_float(x0, l.x)
+            x1 = math.max_float(x1, l.x)
+            z0 = math.min_float(z0, l.z)
+            z1 = math.max_float(z1, l.z)
+        }
+        s.locks = make([]WorldBox, 0)
+        s.locks.push(box((x0 + x1) / 2.0, 0.0, (z0 + z1) / 2.0, 3.0 + (x1 - x0), 0.02, 3.0 + (z1 - z0), 29))
+    }
+    if s.regions.len > 0 { build_ceilings(s) }
+    finish_faces(s)
+}
+
+// Heights over each tile: the room height, raised or lowered by the regions.
+// Under a low ceiling there is no climbing, and nothing tall stands next to
+// it: no hatch, gate or lock gate.
+build_ceilings(s: *Sector) {
+    s.ceilings = make([]float, s.rows * s.columns)
+    for r in 0..s.rows {
+        for c in 0..s.columns {
+            if !is_one_of(tile_at(s, r, c), "#%G") { s.ceilings[r * s.columns + c] = ROOM_HEIGHT }
+        }
+    }
+    k = 0
+    while k + 4 < s.regions.len {
+        column = s.regions[k] as int
+        r0 = s.regions[k + 1] as int
+        cols = s.regions[k + 2] as int
+        rws = s.regions[k + 3] as int
+        height = s.regions[k + 4]
+        for r in r0..(r0 + rws) {
+            for c in column..(column + cols) {
+                if s.ceilings[r * s.columns + c] > 0.0 {
+                    if height < ROOM_HEIGHT {
+                        if is_one_of(tile_at(s, r, c), "123QYRLvDfSXG") {
+                            panic("${s.label}: low ceiling over a tile that needs headroom at ${c} ${r}")
+                        }
+                        if is_one_of(tile_at(s, r + 1, c), "SXYGD") || is_one_of(tile_at(s, r - 1, c), "SXYGD") ||
+                            is_one_of(tile_at(s, r, c + 1), "SXYGD") || is_one_of(tile_at(s, r, c - 1), "SXYGD") {
+                            panic("${s.label}: low ceiling beside a hatch or gate at ${c} ${r}")
+                        }
+                    }
+                    s.ceilings[r * s.columns + c] = height
+                }
+            }
+        }
+        k = k + 5
+    }
+}
+
+// The wall face behind the exit and the start, found once: the nearest tall
+// wall along the four axes, and the normal pointing back into the room.
+finish_faces(s: *Sector) {
+    s.exit_face = face_behind(s, s.exit)
+    s.entry_face = face_behind(s, s.start)
+}
+
+face_behind(s: *Sector, p: Pt) -> float[4] {
+    best_d = 100.0
+    best_dx = 0.0
+    best_dz = 1.0
+    dirs = [0.0, 1.0, 0.0, -1.0, 1.0, 0.0, -1.0, 0.0]
+    for k in 0..4 {
+        dx = dirs[k * 2]
+        dz = dirs[k * 2 + 1]
+        d = 0.02
+        found = false
+        while d <= 4.0 && !found {
+            for w in s.walls {
+                if w.height >= 2.0 && overlaps(p.x + dx * d, p.z + dz * d, 0.0, w) { found = true }
+            }
+            if found {
+                if d < best_d {
+                    best_d = d
+                    best_dx = dx
+                    best_dz = dz
+                }
+            } else {
+                d = d + 0.02
+            }
+        }
+    }
+    face = [p.x + best_dx * best_d, p.z + best_dz * best_d, -best_dx, -best_dz]
+    return face
+}

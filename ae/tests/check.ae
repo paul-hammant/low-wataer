@@ -1,0 +1,794 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The rules, checked headlessly (check.lisp): collision, wall-blocked shots,
+// the gate, combat and weak points, every machine's behaviour, the flood,
+// pumps and drowning, walkways and stairs, lock chambers, waves, saving and
+// difficulty, the arsenal and upgrades. Each test maps its own small sector
+// with the same DSL the campaign is written in.
+//
+//   ./run.sh check
+import std.spec
+import std.math
+import std.fs
+import lowwater.world
+import lowwater.world (campaign, mission, sector, map, row, panel_route, exit_route, at, use_at, theme, prompt)
+import lowwater.levels
+import lowwater.game
+import lowwater.progress
+
+const DT = 0.016666667
+
+tick(g: *Game, dt: float, forward: float, strafe: float, fire: bool, interact: bool) {
+    c = game.controls()
+    c.forward = forward
+    c.strafe = strafe
+    c.fire = fire
+    c.interact = interact
+    game.step(g, dt, c)
+}
+
+ticks(g: *Game, n: int, dt: float, forward: float) {
+    for _i in 0..n { tick(g, dt, forward, 0.0, false, false) }
+}
+
+step_with(g: *Game, dt: float, c: Controls) { game.step(g, dt, c) }
+
+// A game in a one-sector campaign: the rules over a small map.
+in_map(c: *Campaign) -> *Game {
+    g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+    s = game.current_sector(g)
+    g.x = s.start.x
+    g.z = s.start.z
+    return g
+}
+
+aim_pitch(g: *Game, height: float, distance: float) -> float {
+    return math.atan2(height - game.eye_height(g), math.max_float(0.3, distance))
+}
+
+face(g: *Game, m: Machine, height: float) {
+    dx = m.x - g.x
+    dz = m.z - g.z
+    g.yaw = math.atan2(dx, -dz)
+    g.pitch = aim_pitch(g, height, math.sqrt(dx * dx + dz * dz))
+}
+
+alive(g: *Game) -> int {
+    n = 0
+    for m in g.machines {
+        if m.health > 0 { n = n + 1 }
+    }
+    return n
+}
+
+kill_all(g: *Game) {
+    for i in 0..g.machines.len { g.machines[i].health = 0 }
+}
+
+// One machine of KIND at X Z, replacing what the game had.
+only(g: *Game, kind: MachineKind, x: float, z: float, hp: int) {
+    g.machines = make([]Machine, 0)
+    g.machines.push(world.machine_new(kind, x, z, hp))
+}
+
+platforms() -> *Campaign {
+    return campaign() {
+        mission("PLATFORMS", "T1") {
+            sector("PLATFORMS") {
+                prompt("TEST")
+                map() {
+                    row("#######")
+                    row("#  X  #")
+                    row("#     #")
+                    row("###G###")
+                    row("# P   #")
+                    row("#S1233#")
+                    row("#######")
+                }
+                panel_route() { at(1, 5) }
+                exit_route() { at(3, 1) }
+            }
+        }
+    }
+}
+
+locks(eel: bool) -> *Campaign {
+    return campaign() {
+        mission("LOCKS", "T2") {
+            sector("LOCKS") {
+                prompt("TEST")
+                map() {
+                    row("#########")
+                    row("#   X   #")
+                    row("#       #")
+                    row("####G####")
+                    if eel {
+                        row("#V LLL33#")
+                        row("#S LeL3P#")
+                    } else {
+                        row("#V LL333#")
+                        row("#S LL3Q3#")
+                    }
+                    row("#########")
+                }
+                panel_route() { use_at(1, 4) at(4, 4) at(6, 4) }
+                exit_route() { at(4, 2) at(4, 1) }
+            }
+        }
+    }
+}
+
+crest(drone: bool) -> *Campaign {
+    return campaign() {
+        mission("CREST", "T3") {
+            sector("CREST") {
+                prompt("TEST")
+                theme(6)
+                map() {
+                    if drone {
+                        row("#########")
+                        row("%   X   %")
+                        row("%   f   %")
+                        row("%%%%%%  %")
+                        row("%       %")
+                        row("####G####")
+                        row("% P  S  %")
+                        row("#########")
+                    } else {
+                        row("###########")
+                        row("%    X    %")
+                        row("%         %")
+                        row("%   B     %")
+                        row("%      33 %")
+                        row("#####G#####")
+                        row("% P  S    %")
+                        row("###########")
+                    }
+                }
+                panel_route() { at(2, 6) }
+                exit_route() { at(4, 1) }
+            }
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    c = levels.low_water()
+
+    spec.describe(fw, "the opening sector") {
+        spec.it("walks to the gate, fights through it and leaves by the hatch") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            only(g, MachineKind.Crawler, 5.6, -8.1, 3)
+            spec.assert_eq(g.intensity, 0, "calm at the start")
+            tick(g, DT, 0.0, 0.0, false, true)
+            spec.assert_false(g.gate_open, "the gate is out of reach from the start")
+            ticks(g, 60, DT, 1.0)
+            spec.assert_true(g.z >= -3.54 && g.z <= -3.4, "walked up to the gate: z ${g.z}")
+            g.machines[0].x = g.x
+            tick(g, DT, 0.0, 0.0, true, false)
+            spec.assert_eq(g.machines[0].health, 3, "a round through the closed gate is stopped")
+            tick(g, DT, 0.0, 0.0, false, true)
+            spec.assert_true(g.gate_open && game.has_event(g, Ev.Gate), "the control opens the gate")
+            ticks(g, 25, DT, 1.0)
+            spec.assert_true(g.z < -4.5 && g.intensity == 2, "through the gate into the fight")
+            for _i in 0..42 {
+                face(g, g.machines[0], 0.7)
+                tick(g, DT, 0.0, 0.0, true, false)
+            }
+            spec.assert_eq(g.machines[0].health, 0, "the crawler is destroyed")
+            spec.assert_eq(g.intensity, 0, "and the fight is over")
+            g.yaw = 0.0
+            g.pitch = 0.0
+            k = game.controls()
+            k.mouse_x = 20.0
+            step_with(g, DT, k)
+            spec.assert_true(g.yaw > 0.0, "the mouse turns the runner")
+            k.mouse_x = -20.0
+            step_with(g, DT, k)
+            ticks(g, 67, DT, 1.0)
+            tick(g, DT, 0.0, 0.0, false, true)
+            spec.assert_true(g.in_transit && g.sector_index == 0, "through the hatch")
+            ticks(g, 100, DT, 0.0)
+            spec.assert_true(!g.in_transit && g.status == Status.Playing && g.sector_index == 1 && !g.gate_open,
+                             "arrived in the next sector")
+            spec.assert_eq((g.checkpoint as *Game).sector_index, 1, "checkpoint set on arrival")
+        }
+
+        spec.it("loses to a crawler at close range") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            only(g, MachineKind.Crawler, 4.0, -7.8, 3)
+            g.gate_open = true
+            g.health = 20
+            g.x = 4.0
+            g.z = -7.0
+            tick(g, 0.016, 0.0, 0.0, false, false)
+            spec.assert_true(g.status == Status.Lost, "struck down")
+            spec.assert_true(game.has_event(g, Ev.Warning), "warned first")
+        }
+
+        spec.it("retries from the checkpoint, never on the edge of death") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            only(g, MachineKind.Crawler, 5.6, -8.1, 3)
+            g.x = 4.0
+            g.z = -3.5
+            g.health = 80
+            tick(g, 0.016, 0.0, 0.0, false, true)
+            spec.assert_true(g.checkpoint != null, "opening the gate sets a checkpoint")
+            g.x = 5.6
+            g.z = -7.4
+            g.machines[0].attack_time = 0.0
+            g.health = 20
+            tick(g, 0.016, 0.0, 0.0, false, false)
+            spec.assert_true(g.status == Status.Lost, "lost")
+            r = game.retry_game(g)
+            spec.assert_true(r.status == Status.Playing && r.gate_open && r.health == 80 && r.z == -3.5 &&
+                             r.machines[0].health == 3, "back at the gate as it was")
+            r.health = 1
+            r.status = Status.Lost
+            r.machines[0].health = 0
+            r2 = game.retry_game(r)
+            spec.assert_true(r2.health == 80 && r2.machines[0].health == 3, "the checkpoint is unchanged by the retry")
+        }
+    }
+
+    spec.describe(fw, "sentinels") {
+        spec.it("turns to the runner and charges only when facing") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            only(g, MachineKind.Sentinel, 6.5, -9.0, 5)
+            g.x = 4.0
+            g.z = -6.0
+            g.gate_open = true
+            ticks(g, 1, 0.05, 0.0)
+            spec.assert_false(g.machines[0].charging, "not yet facing")
+            ticks(g, 20, 0.05, 0.0)
+            m = g.machines[0]
+            err = math.abs_float(math.atan2(-2.5, -3.0) - m.yaw)
+            spec.assert_true(m.charging && err < 0.3, "charging once turned: ${err}")
+        }
+
+        spec.it("sweeps where it cannot see") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            only(g, MachineKind.Sentinel, 6.5, -9.0, 5)
+            g.x = 30.0
+            g.z = -40.0
+            g.gate_open = true
+            lo = 100.0
+            hi = -100.0
+            for _i in 0..60 {
+                ticks(g, 1, 0.05, 0.0)
+                lo = math.min_float(lo, g.machines[0].yaw)
+                hi = math.max_float(hi, g.machines[0].yaw)
+            }
+            spec.assert_true(hi - lo > 0.3 && !g.machines[0].charging, "sweeps ${hi - lo} rad")
+        }
+
+        spec.it("stops tracking just before the shot, so a sidestep dodges it") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            only(g, MachineKind.Sentinel, 6.5, -9.0, 5)
+            g.machines[0].yaw = math.atan2(-2.5, -3.0)
+            g.x = 4.0
+            g.z = -6.0
+            g.gate_open = true
+            ticks(g, 1, 0.05, 0.0)
+            spec.assert_true(g.machines[0].charging && game.has_event(g, Ev.SentinelWarning) && g.warning_x == 6.5,
+                             "charges and warns")
+            g.z = -3.0
+            ticks(g, 16, 0.05, 0.0)
+            spec.assert_eq(g.health, 100, "the sidestep dodged it")
+            g.z = -6.0
+            g.machines[0].attack_time = 0.0
+            ticks(g, 16, 0.05, 0.0)
+            spec.assert_eq(g.health, 86, "standing still is hit")
+        }
+    }
+
+    spec.describe(fw, "the runner") {
+        spec.it("sprints, crouches, jumps and aims") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            k = game.controls()
+            k.forward = 1.0
+            k.fire = true
+            k.sprint = true
+            step_with(g, 0.05, k)
+            spec.assert_true(g.sprinting && g.z < -1.25 && game.loaded_rounds(g) == 8, "sprinting holds fire")
+            k.fire = false
+            k.crouch = true
+            step_with(g, 0.05, k)
+            spec.assert_true(!g.sprinting && game.eye_height(g) < 1.4, "crouching stops the sprint")
+            k = game.controls()
+            k.jump = true
+            k.aim = true
+            step_with(g, 0.05, k)
+            spec.assert_true(g.feet > 0.0 && g.aim > 0.0, "jumped and aiming")
+            ticks(g, 60, DT, 0.0)
+            spec.assert_true(g.feet == 0.0 && g.aim == 0.0, "landed")
+        }
+
+        spec.it("fires bursts, reloads, switches and dry-fires") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g.weapon = Weapon.Carbine
+            k = game.controls()
+            k.fire = true
+            step_with(g, 0.016, k)
+            spec.assert_true(game.has_event(g, Ev.CarbineShot) && game.loaded_rounds(g) == 17, "the carbine fires")
+            k.weapon = -1
+            k.fire = false
+            for _i in 0..12 { step_with(g, DT, k) }
+            spec.assert_true(game.loaded_rounds(g) == 15 && g.burst_left == 0, "a three-round burst")
+            k.reload = true
+            step_with(g, DT, k)
+            spec.assert_true(game.has_event(g, Ev.Reload), "reloads")
+            k.reload = false
+            k.fire = true
+            for _i in 0..61 { step_with(g, DT, k) }
+            spec.assert_true(game.loaded_rounds(g) >= 17, "fire waits for the reload")
+            k = game.controls()
+            k.weapon = Weapon.Sidearm as int
+            step_with(g, DT, k)
+            spec.assert_eq(game.loaded_rounds(g), 8, "the sidearm")
+            g.sidearm_rounds = 0
+            g.shot_time = 0.0
+            k = game.controls()
+            k.fire = true
+            step_with(g, DT, k)
+            spec.assert_true(game.has_event(g, Ev.DryFire), "dry fire")
+        }
+    }
+
+    spec.describe(fw, "the evacuation finale") {
+        spec.it("defends, purges, brings in the reserves and opens") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g = game.skip_to_sector(g, 5)
+            s = game.current_sector(g)
+            g.x = s.panel.x
+            g.z = s.panel.z
+            tick(g, 0.01, 0.0, 0.0, false, true)
+            spec.assert_true(g.finale == Finale.Defend, "defending")
+            kill_all(g)
+            g.x = s.exit.x
+            g.z = s.exit.z
+            tick(g, 0.01, 0.0, 0.0, false, true)
+            spec.assert_true(g.finale == Finale.Purge && game.has_event(g, Ev.Surge), "the purge")
+            spec.assert_true(game.available_panel(g) == Panel.Sealed, "the hatch is sealed")
+            for _i in 0..121 { tick(g, 0.05, 0.0, 0.0, false, false) }
+            spec.assert_true(g.finale == Finale.Reserve && alive(g) == s.reserves.len, "the reserves arrive")
+            g.status = Status.Lost
+            r = game.retry_game(g)
+            spec.assert_true(r.finale == Finale.Defend && r.purge_time == 0.0 && r.machines.len == s.machines.len &&
+                             alive(r) == s.machines.len, "a retry goes back to the defence")
+            g.status = Status.Playing
+            kill_all(g)
+            tick(g, 0.01, 0.0, 0.0, false, true)
+            spec.assert_true(g.finale == Finale.Ready && g.status == Status.Playing, "ready")
+            tick(g, 0.01, 0.0, 0.0, false, true)
+            spec.assert_true(g.status == Status.Won, "the channel is open")
+        }
+    }
+
+    spec.describe(fw, "the surge gallery") {
+        spec.it("takes its breakers in order and chokes the burst main") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g = game.skip_to_sector(g, 3)
+            g.machines = make([]Machine, 0)
+            s = game.current_sector(g)
+            spec.assert_true(world.has_set_piece(s, SetPieceKind.BurstMain) && game.burst_flow(g) == 1.0, "the main pours")
+            visit(g, s.panel.x, s.panel.z)
+            spec.assert_true(game.available_panel(g) == Panel.GateLocked, "locked behind the breakers")
+            visit(g, s.breakers[1].x, s.breakers[1].z)
+            spec.assert_eq(g.breakers_reset, 0, "west before east")
+            visit(g, s.breakers[0].x, s.breakers[0].z)
+            spec.assert_true(g.breakers_reset == 1 && game.burst_flow(g) > 0.0 && game.burst_flow(g) < 0.5, "choked")
+            g.status = Status.Lost
+            g = game.retry_game(g)
+            spec.assert_eq(g.breakers_reset, 1, "kept by the checkpoint")
+            visit(g, s.panel.x, s.panel.z)
+            spec.assert_false(g.gate_open, "still locked")
+            visit(g, s.breakers[1].x, s.breakers[1].z)
+            visit(g, s.panel.x, s.panel.z)
+            spec.assert_true(g.gate_open && game.burst_flow(g) == 0.0, "isolated")
+        }
+    }
+
+    spec.describe(fw, "combat") {
+        spec.it("doubles damage on a weak point") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            only(g, MachineKind.Sentinel, 4.0, -7.0, 5)
+            g.x = 4.0
+            g.z = -4.5
+            g.gate_open = true
+            g.pitch = math.atan2(1.6 - game.eye_height(g), 2.5)
+            tick(g, DT, 0.0, 0.0, true, false)
+            spec.assert_true(g.machines[0].health == 3 && g.crit_time > 0.0, "a crit: ${g.machines[0].health}")
+        }
+
+        spec.it("a sidestep dodges a crawler's pounce") callback {
+            hurt_still = pounce(c, 0.0)
+            hurt_moving = pounce(c, 1.0)
+            spec.assert_true(hurt_still >= 24 && hurt_moving == 0, "still ${hurt_still}, sidestepping ${hurt_moving}")
+        }
+
+        spec.it("falls back to the sidearm and picks up ammunition") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g.weapon = Weapon.Carbine
+            g.carbine_rounds = 0
+            g.carbine_reserve = 0
+            tick(g, DT, 0.0, 0.0, true, false)
+            spec.assert_true(g.weapon == Weapon.Sidearm, "out of rounds")
+            g.pickups.push(Pickup { kind: Loot.Ammo, x: g.x, z: g.z })
+            tick(g, DT, 0.0, 0.0, false, false)
+            spec.assert_true(g.carbine_reserve == 12 && g.pickups.len == 0, "picked up")
+        }
+
+        spec.it("keeps ambushers dormant until the gate has been open a while") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g = game.skip_to_sector(g, 1)
+            g.gate_open = true
+            g.gate_time = 0.0
+            delayed = 0
+            active = 0
+            for i in 0..g.machines.len {
+                if g.machines[i].delay > 0.0 {
+                    delayed = delayed + 1
+                    if game.machine_active(g, &g.machines[i]) { active = active + 1 }
+                }
+            }
+            spec.assert_true(delayed > 0 && active == 0, "dormant")
+            g.gate_time = 4.9
+            for i in 0..g.machines.len {
+                if g.machines[i].delay > 0.0 && game.machine_active(g, &g.machines[i]) { active = active + 1 }
+            }
+            spec.assert_eq(active, delayed, "awake")
+        }
+    }
+
+    spec.describe(fw, "the flood") {
+        spec.it("drowns a runner who stays down, and a retry lowers the water") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g.machines = make([]Machine, 0)
+            game.set_checkpoint(g)
+            n = 0
+            while n < 4000 && g.status == Status.Playing {
+                tick(g, 0.05, 0.0, 0.0, false, false)
+                n = n + 1
+            }
+            spec.assert_true(g.status == Status.Lost && g.drowned && game.head_under(g), "drowned")
+            (g.checkpoint as *Game).flood = g.flood
+            r = game.retry_game(g)
+            spec.assert_true(r.flood <= 0.4, "the retry's water ${r.flood}")
+        }
+
+        spec.it("slows wading and is pumped away by the main control") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g.machines = make([]Machine, 0)
+            g.flood = 1.0
+            k = game.controls()
+            k.forward = 1.0
+            k.sprint = true
+            step_with(g, 0.05, k)
+            spec.assert_true(!g.sprinting && game.wade_factor(game.water_depth(g)) < 0.6, "wading")
+            g.flood = 0.8
+            g.x = 4.0
+            g.z = -3.5
+            tick(g, 0.05, 0.0, 0.0, false, true)
+            spec.assert_true(g.gate_open, "the gate opens")
+            for _i in 0..120 { tick(g, 0.05, 0.0, 0.0, false, false) }
+            spec.assert_true(g.flood < 0.1, "pumped down to ${g.flood}")
+        }
+    }
+
+    spec.describe(fw, "the campaign") {
+        spec.it("saves, loads and refuses a bad save") callback {
+            dir, _terr = fs.make_temp_dir("", "lowwater")
+            path = "${dir}/progress.txt"
+            p = progress.load(path)
+            spec.assert_true(p.unlocked == 1 && progress.mission_unlocked(p, c, 0) && !progress.mission_unlocked(p, c, 1),
+                             "fresh progress")
+            spec.assert_true(progress.record_mission(p, c, 0, 900.0, 0), "a first time is a record")
+            spec.assert_false(progress.record_mission(p, c, 0, 950.0, 0), "a slower one is not")
+            spec.assert_true(progress.record_mission(p, c, 0, 800.0, 0), "a faster one is")
+            spec.assert_eq(p.unlocked, 2, "the next mission unlocked")
+            p.difficulty = Difficulty.Hard
+            spec.assert_true(p.music_volume == 10 && p.effects_volume == 10, "volumes default to 10")
+            p.music_volume = 3
+            p.effects_volume = 0
+            spec.assert_true(progress.save(p), "saved")
+            q = progress.load(path)
+            spec.assert_true(q.best[0] == 800.0 && q.unlocked == 2 && q.difficulty == Difficulty.Hard &&
+                             q.music_volume == 3 && q.effects_volume == 0, "read back")
+            _w = fs.write(path, "unlocked 99\nmusic-volume -4\nbest-1 nonsense\n")
+            b = progress.load(path)
+            spec.assert_true(b.unlocked == 1 && b.music_volume == 10 && b.best[0] == 0.0, "bad values fall back")
+            spec.assert_true(progress.volume_gain(10) == 1.0 && progress.volume_gain(0) == 0.0 &&
+                             progress.volume_gain(3) > 0.0 && progress.volume_gain(3) < progress.volume_gain(7), "volume curve")
+        }
+
+        spec.it("scales the surge and the damage by difficulty") callback {
+            taken = make([]int, 3)
+            rates = make([]float, 3)
+            for d in 0..3 {
+                g = game.begin_mission(c, 0, d as Difficulty, 0)
+                game.damage_player(g, 20, 0.0, 0.0)
+                taken[d] = 100 - g.health
+                rates[d] = game.flood_rate(g)
+            }
+            spec.assert_true(taken[0] < taken[1] && taken[1] < taken[2], "damage")
+            spec.assert_true(rates[0] < rates[1] && rates[1] < rates[2], "surge")
+            g = game.begin_mission(c, 0, Difficulty.Hard, 0)
+            g.status = Status.Lost
+            spec.assert_true(game.retry_game(g).difficulty == Difficulty.Hard, "a retry keeps the difficulty")
+        }
+
+        spec.it("starts mid-mission with the weapons recovered on the way") callback {
+            g = game.skip_to_sector(game.begin_mission(c, 0, Difficulty.Standard, 0), 3)
+            s = game.current_sector(g)
+            spec.assert_true(g.sector_index == 3 && g.x == s.start.x && g.z == s.start.z &&
+                             g.machines.len == s.machines.len, "in sector 4")
+            spec.assert_true(g.has_scatter && g.scatter_reserve > 0 && !g.has_harpoon, "with the scattergun")
+            h = game.skip_to_sector(game.begin_mission(c, 1, Difficulty.Standard, 0), 4)
+            spec.assert_true(h.has_harpoon, "with the harpoon gun")
+        }
+    }
+
+    spec.describe(fw, "walkways and stairs") {
+        spec.it("climbs the stair, is out of a crawler's reach, and comes down") callback {
+            pc = platforms()
+            g = in_map(pc)
+            g.yaw = world.PI / 2.0
+            ticks(g, 150, DT, 1.0)
+            spec.assert_true(g.x > 12.0 && g.feet > 1.1 && g.feet < 1.3, "up at ${g.x} feet ${g.feet}")
+            only(g, MachineKind.Crawler, g.x, g.z + 1.6, 4)
+            g.machines[0].alert = true
+            g.gate_open = true
+            ticks(g, 120, DT, 0.0)
+            spec.assert_eq(g.health, 100, "out of reach")
+            g.machines = make([]Machine, 0)
+            g.yaw = 1.5 * world.PI
+            ticks(g, 200, DT, 1.0)
+            spec.assert_true(g.x < 4.0 && g.feet == 0.0, "back down")
+            _x, z = game.move_actor(g, 12.3, -15.0, 0.0, 0.2, 0.25, 0.0)
+            spec.assert_true(z > -15.0, "a step can be walked onto")
+            g.x = 15.0
+            g.feet = 1.2
+            g.flood = 1.5
+            spec.assert_true(!game.head_under(g) && game.water_depth(g) < 0.4, "high and dry")
+            g.x = 3.0
+            g.feet = 0.0
+            px, _pz = game.path_toward(g, 3.0, -15.0, 15.0, -15.0, 0.3, true)
+            spec.assert_true(px > 3.0, "the path climbs the stair")
+        }
+    }
+
+    spec.describe(fw, "lock chambers") {
+        spec.it("floods to float a runner up to the walkway, and drowns machines") callback {
+            lc = locks(false)
+            g = in_map(lc)
+            g.x = 12.0
+            g.z = -13.0
+            g.yaw = world.PI / 2.0
+            ticks(g, 60, DT, 1.0)
+            spec.assert_true(g.x < 13.6 && g.feet == 0.0, "the walkway is out of reach when dry")
+            g.x = 3.0
+            g.z = -12.0
+            tick(g, 0.05, 0.0, 0.0, false, true)
+            spec.assert_true(g.lock_filling, "the valve fills the lock")
+            for _i in 0..140 { tick(g, 0.05, 0.0, 0.0, false, false) }
+            spec.assert_true(g.lock_level > 1.2, "full")
+            g.x = 12.0
+            g.z = -14.6
+            ticks(g, 30, DT, 0.0)
+            spec.assert_true(g.feet > 0.7 && !game.head_under(g), "floating")
+            ticks(g, 110, DT, 1.0)
+            spec.assert_true(g.x > 16.5 && g.feet > 1.1 && g.feet < 1.3 && game.available_panel(g) == Panel.Gate,
+                             "stepped off onto the walkway at ${g.x}")
+            only(g, MachineKind.Crawler, 12.0, -15.0, 4)
+            g.gate_open = true
+            g.gate_time = 5.0
+            for _i in 0..100 { tick(g, 0.05, 0.0, 0.0, false, false) }
+            spec.assert_eq(g.machines[0].health, 0, "shorted out")
+            g.x = 3.0
+            g.z = -12.0
+            g.feet = 0.0
+            tick(g, 0.05, 0.0, 0.0, false, true)
+            spec.assert_false(g.lock_filling, "draining")
+            for _i in 0..120 { tick(g, 0.05, 0.0, 0.0, false, false) }
+            spec.assert_true(g.lock_level == 0.0, "dry")
+        }
+    }
+
+    spec.describe(fw, "wardens") {
+        spec.it("turns frontal fire, is open from behind, slams and vents") callback {
+            g = warden_game(c, world.PI)
+            tick(g, DT, 0.0, 0.0, true, false)
+            spec.assert_true(g.machines[0].health == 8 && game.has_event(g, Ev.Shield), "the shield turns it")
+            g = warden_game(c, 0.0)
+            tick(g, DT, 0.0, 0.0, true, false)
+            spec.assert_eq(g.machines[0].health, 6, "the core in its back")
+            still, vent = slam(c, false)
+            backed, _v = slam(c, true)
+            spec.assert_true(still >= 28 && vent && backed == 0, "slam ${still} venting ${vent}, backing off ${backed}")
+        }
+    }
+
+    spec.describe(fw, "eels") {
+        spec.it("live only in deep water, hunt swimmers and never hold the hatch") callback {
+            ec = locks(true)
+            g = in_map(ec)
+            spec.assert_true(g.machines[0].kind == MachineKind.Eel, "an eel")
+            spec.assert_false(game.machine_active(g, &g.machines[0]), "out of sight while dry")
+            spec.assert_false(game.threats_remain(g), "it does not hold the hatch")
+            g.lock_filling = true
+            g.lock_level = world.LOCK_FULL
+            spec.assert_true(game.machine_active(g, &g.machines[0]), "out in the water")
+            g.x = 10.0
+            g.z = -13.5
+            g.feet = 0.77
+            ticks(g, 240, DT, 0.0)
+            spec.assert_true(g.health < 100, "a swimmer is bitten")
+            spec.assert_true(game.in_lock(g, g.machines[0].x, g.machines[0].z) && g.machines[0].trail_n > 3, "it stays in the lock")
+            g.x = 21.0
+            g.z = -15.0
+            g.feet = 1.2
+            g.health = 100
+            ticks(g, 240, DT, 0.0)
+            spec.assert_eq(g.health, 100, "out of reach on the walkway")
+            g.lock_filling = false
+            g.lock_level = 0.0
+            spec.assert_false(game.machine_active(g, &g.machines[0]), "drained")
+        }
+    }
+
+    spec.describe(fw, "drones") {
+        spec.it("hover, fire, fly over parapets and can be shot down") callback {
+            dc = crest(true)
+            g = in_map(dc)
+            spec.assert_true(g.machines[0].kind == MachineKind.Drone && world.open_sky(game.current_sector(g)), "a drone in the open")
+            g.gate_open = true
+            g.gate_time = 5.0
+            g.x = 12.0
+            g.z = -6.0
+            g.wave_time = 1000.0
+            ticks(g, 600, DT, 0.0)
+            spec.assert_true(g.health < 100 && g.machines[0].lift > 1.9, "it fires from the air")
+            _x1, z1 = game.move_actor(g, 12.0, -12.0, 0.0, 1.8, 0.35, 2.0)
+            spec.assert_true(z1 > -10.5, "it flies over the parapet")
+            _x2, z2 = game.move_actor(g, 12.0, -7.0, 0.0, -2.0, 0.25, 0.0)
+            spec.assert_true(z2 > -7.4, "the runner cannot")
+            g.health = 100
+            for _i in 0..30 {
+                g.machines[0].x = 12.0
+                g.machines[0].z = -10.0
+                g.machines[0].mode = Mode.Idle
+                g.machines[0].yaw = 0.0
+                face(g, g.machines[0], g.machines[0].lift)
+                tick(g, DT, 0.0, 0.0, true, false)
+            }
+            spec.assert_eq(g.machines[0].health, 0, "shot down")
+        }
+    }
+
+    spec.describe(fw, "waves") {
+        spec.it("strike in the open, spare the sheltered and the high") callback {
+            wc = crest(false)
+            spec.assert_true(wave_damage(wc, 20.0, -6.0, 0.0) >= 14, "caught in the open")
+            spec.assert_eq(wave_damage(wc, 13.6, -9.0, 0.0), 0, "in the lee of the breakwater")
+            spec.assert_true(wave_damage(wc, 10.4, -9.0, 0.0) > 0, "on its weather side")
+            spec.assert_eq(wave_damage(wc, 22.0, -12.0, 1.2), 0, "up on the walkway")
+            g = in_map(wc)
+            wave_run(g, 20.0, -6.0, 0.0)
+            spec.assert_true(g.x > 24.0, "carried to ${g.x}")
+        }
+    }
+
+    spec.describe(fw, "the arsenal") {
+        spec.it("harpoons through two, carries weapons and earns upgrades") callback {
+            g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+            g.machines = make([]Machine, 0)
+            g.machines.push(world.machine_new(MachineKind.Crawler, 4.0, -6.0, 9))
+            g.machines.push(world.machine_new(MachineKind.Crawler, 4.0, -8.0, 9))
+            g.gate_open = true
+            g.has_harpoon = true
+            g.weapon = Weapon.Harpoon
+            g.x = 4.0
+            g.z = -3.5
+            g.pitch = math.atan2(0.7 - game.eye_height(g), 3.0)
+            tick(g, DT, 0.0, 0.0, true, false)
+            spec.assert_true(g.machines[0].health < 9 && g.machines[1].health < 9, "through both")
+            spec.assert_true(game.begin_mission(c, 2, Difficulty.Standard, 0).has_harpoon, "carried into the storm deck")
+            spec.assert_false(game.begin_mission(c, 1, Difficulty.Standard, 0).has_harpoon, "not yet in the locks")
+            all = world.UPGRADE_MAGAZINE | world.UPGRADE_QUICK_RELOAD | world.UPGRADE_PLATING
+            u = game.begin_mission(c, 0, Difficulty.Standard, all)
+            spec.assert_eq(game.magazine_size(Weapon.Carbine, u), 24, "extended magazine")
+            spec.assert_true(game.reload_duration(Weapon.Carbine, u) < 1.0, "quick reload")
+            game.damage_player(u, 20, 0.0, 0.0)
+            spec.assert_true(u.health > 80, "plating")
+            dir, _terr = fs.make_temp_dir("", "lowwater")
+            p = progress.load("${dir}/progress.txt")
+            _r1 = progress.record_mission(p, c, 0, 900.0, 1)
+            spec.assert_eq(p.upgrades, 0, "one cache earns nothing")
+            _r2 = progress.record_mission(p, c, 0, 950.0, 2)
+            spec.assert_true(p.upgrades == world.UPGRADE_MAGAZINE && p.caches[0] == 2, "both caches earn the magazine")
+            h = game.skip_to_sector(game.begin_mission(c, 0, Difficulty.Standard, 0), 1)
+            cache = game.current_sector(h).caches[0]
+            h.health = 50
+            h.x = cache.x
+            h.z = cache.z
+            tick(h, 0.016, 0.0, 0.0, false, false)
+            tick(h, 0.016, 0.0, 0.0, false, false)
+            spec.assert_true(h.caches_found.len == 1 && h.health == 80, "a cache found")
+        }
+    }
+
+    return spec.run_summary(fw)
+}
+
+// Teleport, then work whatever control is there.
+visit(g: *Game, x: float, z: float) {
+    g.x = x
+    g.z = z
+    tick(g, 0.01, 0.0, 0.0, false, true)
+}
+
+// Damage taken from a crawler's pounce, sidestepping with STRAFE while it leaps.
+pounce(c: *Campaign, strafe: float) -> int {
+    g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+    only(g, MachineKind.Crawler, 4.0, -7.6, 4)
+    g.machines[0].alert = true
+    g.x = 4.0
+    g.z = -4.5
+    g.gate_open = true
+    g.gate_time = 5.0
+    for _i in 0..70 {
+        m = g.machines[0]
+        s = 0.0
+        if m.mode == Mode.Windup || m.mode == Mode.Pounce { s = strafe }
+        tick(g, DT, 0.0, s, false, false)
+    }
+    return 100 - g.health
+}
+
+warden_game(c: *Campaign, yaw: float) -> *Game {
+    g = game.begin_mission(c, 0, Difficulty.Standard, 0)
+    only(g, MachineKind.Warden, 4.0, -7.0, 8)
+    g.machines[0].yaw = yaw
+    g.x = 4.0
+    g.z = -3.5
+    g.gate_open = true
+    g.gate_time = 5.0
+    g.pitch = math.atan2(1.1 - game.eye_height(g), 3.5)
+    return g
+}
+
+// Damage from a warden's slam standing, or backing off while it rears; and
+// whether it vents after.
+slam(c: *Campaign, back: bool) -> (int, bool) {
+    g = warden_game(c, world.PI)
+    g.machines[0].z = -5.4
+    g.machines[0].alert = true
+    vented = false
+    for _i in 0..60 {
+        f = 0.0
+        if back && g.machines[0].mode == Mode.Windup { f = -1.0 }
+        tick(g, DT, f, 0.0, false, false)
+        if g.machines[0].mode == Mode.Vent { vented = true }
+    }
+    return 100 - g.health, vented
+}
+
+wave_run(g: *Game, x: float, z: float, feet: float) {
+    g.machines = make([]Machine, 0)
+    g.gate_open = true
+    g.wave_time = 0.01
+    g.wave_dir = 1.0
+    g.x = x
+    g.z = z
+    g.feet = feet
+    ticks(g, 300, DT, 0.0)
+}
+
+wave_damage(c: *Campaign, x: float, z: float, feet: float) -> int {
+    g = in_map(c)
+    wave_run(g, x, z, feet)
+    return 100 - g.health
+}

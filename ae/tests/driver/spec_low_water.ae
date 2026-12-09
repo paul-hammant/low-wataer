@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Low Water over AetherUIDriver: the title, the campaign screen and its
+// settings, the briefing, then a real run of the first sector played with
+// the player's own keys -- walk to the floodgate, open it, change weapon,
+// pause and resume -- read back from the words on screen. Then the campaign
+// screen's unlock code.
+//
+// Run by tests/run_specs.sh, which starts the game on a free port with fresh
+// progress and stops it afterwards.
+import std.spec
+import std.string
+import uidriver
+
+has(needle: string) -> bool { return uidriver.wait_body_contains("/widgets", needle, 40) == 1 }
+
+key(name: string) {
+    uidriver.key(name)
+    sleep(120)
+}
+
+key_up(name: string) {
+    uidriver.post_ok(string.concat("/canvas/1/keyup?name=", name), "POST canvas keyup")
+}
+
+hold(name: string, ms: int) {
+    uidriver.key(name)
+    sleep(ms)
+    key_up(name)
+}
+
+main() {
+    fw = spec.init()
+    ok = has("PRESS ENTER")
+
+    spec.describe(fw, "Low Water over AetherUIDriver") {
+        spec.it("opens on the title screen with its version") callback {
+            spec.assert_true(ok, "the title screen")
+            spec.assert_true(has("LOW WATER") && has("V1.2.0"), "the logo and the version")
+        }
+
+        spec.it("Enter opens the campaign, the first mission new and the rest locked") callback {
+            key("Return")
+            spec.assert_true(has("CAMPAIGN"), "the campaign screen")
+            spec.assert_true(has("> M1  INTAKE STATION    NEW"), "M1 selected and new")
+            spec.assert_true(has("M2  TIDAL LOCKS    LOCKED"), "M2 locked")
+        }
+
+        spec.it("changes the difficulty and the volume from the keyboard") callback {
+            for _i in 0..4 { key("Down") }
+            key("Right")
+            spec.assert_true(has("> DIFFICULTY   < HARD >"), "hard")
+            key("Left")
+            spec.assert_true(has("> DIFFICULTY   < STANDARD >"), "back to standard")
+            key("Down")
+            key("Left")
+            spec.assert_true(has("> MUSIC        < #########- >"), "music down a step")
+            key("Right")
+            spec.assert_true(has("MUSIC        < ########## >"), "and up again")
+        }
+
+        spec.it("briefs the first mission") callback {
+            for _i in 0..5 { key("Up") }
+            key("Return")
+            spec.assert_true(has("MISSION 1 OF 4"), "the briefing")
+            spec.assert_true(has("OBJECTIVE  -  OPEN THE EVACUATION CHANNEL"), "its goal")
+            spec.assert_true(has("02:14.  THE STORM SURGE"), "its text types itself out")
+        }
+
+        spec.it("deploys into the service lock with the HUD up") callback {
+            key("Return")
+            spec.assert_true(has("SECTOR 1/6  SERVICE LOCK"), "the sector")
+            spec.assert_true(has("DRAIN THE INTAKE"), "the objective")
+            spec.assert_true(has("INTEGRITY  100"), "full integrity")
+            spec.assert_true(has("SIDEARM") && has("\"08\""), "the sidearm, loaded")
+            spec.assert_true(has("THE SURGE IS RISING  -  RUN THE PUMPS") || has("SECTOR 1"), "the opening notice")
+        }
+
+        spec.it("walks to the floodgate and opens it with E") callback {
+            hold("w", 1300)
+            spec.assert_true(has("[E]  CYCLE FLOODGATE"), "the floodgate's prompt")
+            key("e")
+            spec.assert_true(has("CLEAR THE MACHINES  -  2 LEFT"), "the gate opens on two machines")
+        }
+
+        spec.it("changes weapon, pauses and resumes") callback {
+            key("2")
+            spec.assert_true(has("BURST CARBINE") && has("RESERVE  36"), "the carbine and its reserve")
+            key("Escape")
+            spec.assert_true(has("PAUSED"), "paused")
+            key("Escape")
+            spec.assert_true(has("SECTOR 1/6  SERVICE LOCK"), "resumed")
+        }
+
+        spec.it("draws the sector into the GPU view") callback {
+            body = uidriver.get_body("/gpuview/1/pixel?x=640&y=500")
+            spec.assert_contains(body, "pixel", "a pixel read back")
+            spec.assert_false(string.contains(body, "\"pixel\":0}") == 1, "not black: ${body}")
+        }
+
+        spec.it("unlocks every mission with the campaign code") callback {
+            key("Escape")
+            key("q")
+            spec.assert_true(has("CAMPAIGN"), "back on the campaign screen")
+            for k in ["Up", "Down", "Up", "Down", "Left", "Left", "Right", "Right"] { key(k) }
+            spec.assert_true(has("ALL MISSIONS UNLOCKED"), "the banner")
+            spec.assert_true(has("M4  CONTROL CORE    NEW"), "the core is open")
+        }
+    }
+    return spec.run_summary(fw)
+}

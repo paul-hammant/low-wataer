@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Renders sectors and machines offscreen to PNGs for art review (--gallery):
+//   ./build.sh tools/gallery.ae gallery && ./build/gallery build/shots [mission sector]
+import std.os
+import std.string
+import std.fs
+import ae3d.core
+import ae3d.gl
+import ae3d.offscreen
+import ae3d.png
+import lowwater.world
+import lowwater.levels
+import lowwater.game
+import lowwater.pilot
+import lowwater.view
+
+const W = 960
+const H = 540
+
+shoot(v: *View, bk: *Backend, target: ptr, g: *Game, path: string, frames: int) {
+    for _f in 0..frames {
+        view.view_frame(v, g, 1.0 / 60.0, 0.0, 0.0)
+        core.backend_render(bk, view.view_camera(v), v.sun)
+    }
+    _ok = png.write(path, offscreen.target_pixels(target), W, H)
+    println("wrote ${path}")
+}
+
+main() {
+    out = "build/shots"
+    if os.args_count() > 1 { out = os.args_get(1) }
+    _m = fs.mkdir_p(out)
+    ctx = offscreen.context_create(W, H)
+    r = gl.renderer_new()
+    bk = gl.backend(r)
+    if !core.backend_init(&bk, ctx, W, H) {
+        println("gallery: no OpenGL")
+        exit(1)
+    }
+    target = offscreen.target_create(W, H)
+    gl.renderer_set_target(r, target)
+    v = view.view_new(r as ptr, W, H, "${out}/textures")
+    view.view_resize(v, W, H)
+    c = levels.low_water()
+    only_m = -1
+    only_s = -1
+    if os.args_count() > 3 {
+        a, _e1 = string.to_int(os.args_get(2))
+        b, _e2 = string.to_int(os.args_get(3))
+        only_m = a - 1
+        only_s = b - 1
+    }
+    for mi in 0..world.mission_count(c) {
+        if only_m >= 0 && mi != only_m { continue }
+        m = world.mission_at(c, mi)
+        for si in 0..world.sector_count(m) {
+            if only_s >= 0 && si != only_s { continue }
+            g = game.skip_to_sector(game.begin_mission(c, mi, Difficulty.Standard, 0), si)
+            // Wake the machines and give them a moment, then look down the sector.
+            g.gate_open = true
+            g.gate_time = 5.0
+            k = game.controls()
+            for _i in 0..30 { game.step(g, 1.0 / 60.0, k) }
+            g.health = 100
+            g.status = Status.Playing
+            g.yaw = 3.14159
+            if mi == 0 && si == 0 { g.yaw = 0.0 }
+            shoot(v, &bk, target, g, "${out}/m${mi + 1}-s${si + 1}.png", 3)
+        }
+    }
+}

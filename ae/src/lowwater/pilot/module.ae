@@ -1,0 +1,295 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The smoke-test autopilot: plays a mission through normal game steps. It
+// follows each sector's routes, works the controls on them, aims at weak
+// points, flanks wardens and the rig, jumps the rig's beam, runs the pumps
+// when the water gets deep and hunts the last stragglers.
+//
+// The opening encounter (mission 1, sector 1) is scripted frame by frame at
+// 1/60 s, as the Lisp's ADVANCE-SMOKE-ENCOUNTER; every other sector is driven
+// by the route at 0.04 s a step (ADVANCE-SMOKE-ROUTE). `drive` asks for the
+// step's controls and its length, then the caller steps the game.
+
+import std.math
+import lowwater.world
+import lowwater.game
+
+exports (Pilot, pilot_new, drive, aim_height)
+
+struct Pilot {
+    frame: int
+    sector: int
+    gate_open: bool
+    points: RoutePt[]
+    // Optional imperfections (tools/sim-human): 0 for the exact autopilot.
+    human: bool
+}
+
+pilot_new() -> *Pilot {
+    p = heap.new(Pilot)
+    p.sector = -1
+    return p
+}
+
+sq(x: float) -> float { return x * x }
+
+wrap(a: float) -> float {
+    tau = 2.0 * world.PI
+    r = a + world.PI
+    r = r - tau * math.floor(r / tau)
+    return r - world.PI
+}
+
+// Where to aim on each machine: its weak point where it has one.
+aim_height(m: *Machine) -> float {
+    return match m.kind {
+        Crawler -> 0.86
+        Sentinel -> 1.6
+        Skitter -> 0.3
+        Warden -> 1.1
+        Eel -> m.lift
+        Drone -> m.lift
+        Rig -> 1.45
+    }
+}
+
+// The rig is aimed at its nearest living core; anything else at itself.
+aim_point(g: *Game, m: *Machine) -> (float, float) {
+    if m.kind != MachineKind.Rig { return m.x, m.z }
+    best = 1000000.0
+    bx = m.x
+    bz = m.z
+    for i in 0..3 {
+        if m.cores[i] > 0 {
+            cx, _cy, cz = game.rig_core_position(m, i)
+            d = sq(cx - g.x) + sq(cz - g.z)
+            if d < best {
+                best = d
+                bx = cx
+                bz = cz
+            }
+        }
+    }
+    return bx, bz
+}
+
+// Yaw and pitch deltas that bring the sights onto the machine's aim point.
+aim_at(g: *Game, m: *Machine) -> (float, float) {
+    tx, tz = aim_point(g, m)
+    dx = tx - g.x
+    dz = tz - g.z
+    dist = math.max_float(0.01, math.sqrt(dx * dx + dz * dz))
+    yaw = math.atan2(dx, -dz)
+    pitch = math.atan2(aim_height(m) - game.eye_height(g), dist)
+    return wrap(yaw - g.yaw), pitch - g.pitch
+}
+
+// Mouse units for a turn of RADIANS (the game turns 0.0025 rad a unit, less while aiming).
+mouse(g: *Game, radians: float) -> float {
+    return radians / (0.0025 * (1.0 - 0.40 * g.aim))
+}
+
+core_facing(g: *Game, m: *Machine) -> bool {
+    for i in 0..3 {
+        if m.cores[i] > 0 {
+            cx, _cy, cz = game.rig_core_position(m, i)
+            ax = cx - m.x
+            az = cz - m.z
+            bx = g.x - m.x
+            bz = g.z - m.z
+            n = math.max_float(0.0001, math.sqrt((ax * ax + az * az) * (bx * bx + bz * bz)))
+            if (ax * bx + az * bz) / n > 0.6 { return true }
+        }
+    }
+    return false
+}
+
+shot_open(g: *Game, m: *Machine) -> bool {
+    if m.kind == MachineKind.Rig { return core_facing(g, m) }
+    if m.kind == MachineKind.Warden { return m.mode == Mode.Vent || !game.warden_front(m, g.x, g.z) }
+    return true
+}
+
+// The nearest machine in sight, preferring one whose weak point is open.
+visible_target(g: *Game) -> int {
+    if !g.gate_open { return -1 }
+    best = -1
+    best_score = 0.0
+    ey = game.eye_height(g)
+    for i in 0..g.machines.len {
+        m = &g.machines[i]
+        if !game.machine_active(g, m) { continue }
+        tx, tz = aim_point(g, m)
+        dx = tx - g.x
+        dz = tz - g.z
+        d = math.sqrt(dx * dx + dz * dz)
+        if d < 0.31 || d > 13.0 { continue }
+        dy = aim_height(m) - ey
+        len = math.sqrt(d * d + dy * dy)
+        if game.ray_hit_wall(g, g.x, ey, g.z, dx / len, dy / len, dz / len, len - 0.3) < len - 0.3 { continue }
+        score = d * d
+        if !shot_open(g, m) { score = score + 400.0 }
+        if best < 0 || score < best_score {
+            best = i
+            best_score = score
+        }
+    }
+    return best
+}
+
+// Where to stand to hit a warden in the back, or the rig's living core.
+flank_goal(g: *Game, m: *Machine) -> (float, float) {
+    if m.kind == MachineKind.Warden { return m.x - 3.0 * math.sin(m.yaw), m.z + 3.0 * math.cos(m.yaw) }
+    for i in 0..3 {
+        if m.cores[i] > 0 {
+            cx, _cy, cz = game.rig_core_position(m, i)
+            ux = cx - m.x
+            uz = cz - m.z
+            n = math.max_float(0.01, math.sqrt(ux * ux + uz * uz))
+            return m.x + 4.5 * ux / n, m.z + 4.5 * uz / n
+        }
+    }
+    return m.x, m.z
+}
+
+path_step(g: *Game, tx: float, tz: float) -> (float, float) {
+    return game.path_toward(g, g.x, g.z, tx, tz, 0.3, true)
+}
+
+// A beam about to sweep through the runner's bearing: jump it.
+beam_incoming(g: *Game) -> bool {
+    for i in 0..g.machines.len {
+        m = &g.machines[i]
+        if m.kind != MachineKind.Rig || m.health <= 0 { continue }
+        bearing = math.atan2(g.x - m.x, -(g.z - m.z))
+        for a in game.rig_beam_angles(m) {
+            d = wrap(bearing - a)
+            if d > 0.0 && d < 0.32 { return true }
+        }
+    }
+    return false
+}
+
+// The controls for the next step, and how long a step to take.
+drive(p: *Pilot, g: *Game) -> (Controls, float) {
+    p.frame = p.frame + 1
+    if g.mission == 0 && g.sector_index == 0 { return encounter(p, g), 1.0 / 60.0 }
+    return route(p, g), 0.04
+}
+
+// The opening encounter, frame by frame: walk to the floodgate, open it,
+// take the carbine to the crawler and sentinel, walk to the hatch.
+encounter(p: *Pilot, g: *Game) -> Controls {
+    f = p.frame
+    c = game.controls()
+    if (f >= 1 && f <= 59) || (f >= 61 && f <= 88) || (f >= 218 && f <= 315) { c.forward = 1.0 }
+    c.interact = f == 60 || f == 316
+    if f == 125 { c.weapon = Weapon.Carbine as int }
+    target = -1
+    if f >= 135 && f <= 217 {
+        for i in 0..g.machines.len {
+            if target < 0 && game.machine_active(g, &g.machines[i]) { target = i }
+        }
+    }
+    if target >= 0 {
+        dyaw, dpitch = aim_at(g, &g.machines[target])
+        c.mouse_x = mouse(g, dyaw)
+        c.mouse_y = -mouse(g, dpitch)
+        c.fire = true
+    } else {
+        c.mouse_x = mouse(g, wrap(-g.yaw))
+        c.mouse_y = mouse(g, g.pitch)
+    }
+    return c
+}
+
+route(p: *Pilot, g: *Game) -> Controls {
+    s = game.current_sector(g)
+    if p.sector != g.sector_index || p.gate_open != g.gate_open {
+        p.sector = g.sector_index
+        p.gate_open = g.gate_open
+        p.points = make([]RoutePt, 0)
+        source = s.panel_route
+        if g.gate_open { source = s.exit_route }
+        for r in source { p.points.push(r) }
+    }
+    // Drop waypoints already reached, but never a control to work or the last.
+    while p.points.len > 1 && !p.points[0].use &&
+          sq(p.points[0].x - g.x) + sq(p.points[0].z - g.z) < 0.12 * 0.12 {
+        p.points = p.points[1..]
+    }
+    c = game.controls()
+    if p.points.len == 0 { return c }
+    first = p.points[0]
+    last = p.points.len == 1
+    use_here = first.use && sq(first.x - g.x) + sq(first.z - g.z) < 0.7 * 0.7
+    target = visible_target(g)
+    m = game.current_mission(g)
+    pump = g.flood > 0.9 && g.gate_open && g.pump_cooldown == 0.0 && m.pumps && g.finale != Finale.Purge
+    straggler = -1
+    if target < 0 && g.gate_open && last && game.hatch_locked(g) {
+        for i in 0..g.machines.len {
+            if straggler < 0 && game.machine_active(g, &g.machines[i]) { straggler = i }
+        }
+    }
+    px = first.x
+    pz = first.z
+    if pump {
+        px, pz = path_step(g, s.panel.x, s.panel.z)
+    } else if straggler >= 0 {
+        sm = &g.machines[straggler]
+        if sm.kind == MachineKind.Rig {
+            gx, gz = flank_goal(g, sm)
+            px, pz = path_step(g, gx, gz)
+        } else {
+            px, pz = path_step(g, sm.x, sm.z)
+        }
+    } else if sq(first.x - g.x) + sq(first.z - g.z) > 2.25 {
+        px, pz = path_step(g, first.x, first.z)
+    }
+    dx = px - g.x
+    dz = pz - g.z
+    distance = math.sqrt(dx * dx + dz * dz)
+    dyaw = wrap(math.atan2(dx, -dz) - g.yaw)
+    dpitch = -g.pitch
+    open = true
+    if target >= 0 {
+        tm = &g.machines[target]
+        dyaw, dpitch = aim_at(g, tm)
+        open = shot_open(g, tm)
+    }
+    panel = game.available_panel(g)
+    ready = panel == Panel.Breaker || (pump && panel == Panel.Pumps) ||
+            (use_here && (panel == Panel.ValveFill || panel == Panel.ValveDrain)) ||
+            (last && (panel == Panel.Gate || panel == Panel.Evacuation))
+    c.mouse_x = mouse(g, dyaw)
+    c.mouse_y = -mouse(g, dpitch)
+    if target >= 0 && !open {
+        // Flank: walk to the machine's open side while keeping the sights on it.
+        gx, gz = flank_goal(g, &g.machines[target])
+        fx, fz = path_step(g, gx, gz)
+        vx = fx - g.x
+        vz = fz - g.z
+        n = math.max_float(0.01, math.sqrt(vx * vx + vz * vz))
+        vx = vx / n
+        vz = vz / n
+        c.forward = vx * math.sin(g.yaw) - vz * math.cos(g.yaw)
+        c.strafe = vx * math.cos(g.yaw) + vz * math.sin(g.yaw)
+    } else if target >= 0 || ready {
+        c.forward = 0.0
+        if target >= 0 {
+            c.strafe = if math.sin(2.2 * g.time) > 0.0 { 1.0 } else { -1.0 }
+        }
+    } else if pump || straggler >= 0 {
+        c.forward = 1.0
+    } else {
+        c.forward = math.min_float(1.0, distance / (3.6 * 0.04))
+    }
+    c.fire = target >= 0 && open
+    c.interact = ready && target < 0
+    c.reload = game.loaded_rounds(g) == 0
+    c.jump = beam_incoming(g)
+    if use_here && ready && target < 0 { p.points = p.points[1..] }
+    return c
+}

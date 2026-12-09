@@ -1,0 +1,110 @@
+# Low Water, in Aether
+
+A port of Low Water (the Common Lisp game in the parent directory, at commit
+`c14c4b0`, release 1.2.0) to [Aether](https://github.com/aether-lang-dev/aether):
+[ae3d](https://github.com/aether-lang-dev/ae3d) draws the sectors, and
+[aether-ui](https://github.com/aether-lang-dev/aether-ui) gives the window, the
+screens and the HUD's words, so [AetherUIDriver](../../../scm/aether-ui/docs)
+can drive and read a run the way a player sees it. The Lisp original is
+unchanged and is the reference. GPL-3.0-or-later, as the original; each file
+keeps Anthony Green's copyright.
+
+## Layout
+
+| | |
+|---|---|
+| `src/lowwater/world` | boxes, machines, sectors, missions, and the DSL a campaign is written in |
+| `src/lowwater/levels` | the campaign: 4 missions, 21 sectors |
+| `src/lowwater/game` | the rules (`game.lisp`): the runner, seven machine kinds, weapons, water, locks, waves, the finale, checkpoints |
+| `src/lowwater/progress` | saves, best times, upgrades, difficulty, volumes |
+| `src/lowwater/pilot` | the smoke autopilot |
+| `src/lowwater/view` | the picture (`scene.lisp`): dressing, machines, effects, water, storm, lights, the weapon in hand |
+| `src/lowwater/sound` | the sound (`audio.lisp`): every effect synthesized, ambience beds, the mixer, the layered score |
+| `src/main.ae` | the window, screens, HUD and input (`desktop.lisp`, `hud.lisp`) |
+| `tests/check.ae` | the rules' checks (`check.lisp`) |
+| `tests/check_sound.ae` | the sound's checks |
+| `tests/driver/spec_low_water.ae` | the game over AetherUIDriver |
+| `tools/sim.ae` | the headless autopilot route (`tools/sim.lisp`) |
+| `tools/gallery.ae` | every sector rendered offscreen to PNG (`--gallery`) |
+
+## From s-expressions to blocks
+
+The Lisp wrote a sector as a quoted list handed to `sector-from-map`; here it
+is a block, and what it holds is said inside it
+([closures-and-builder-dsl.md](../../../scm/aether/docs/closures-and-builder-dsl.md)):
+
+```aether
+sector("FILTER HALL") {
+    objective("FIND THE FILTER BYPASS")
+    prompt("OPEN FILTER BYPASS")
+    map() {
+        row("###########")
+        row("#X   a  ~ #")
+        ...
+    }
+    panel_route() { at(7, 9) at(8, 6) }
+    ceiling(1, 1, 9, 4, 6.4)
+    crew_log("SHIFT LOG 01:52  -  SURGE ALARM.  THE CORE WANTS A FULL SEAL.")
+}
+```
+
+`campaign()` is a `builder`: its block declares everything, then it reads
+each map into walls, machines and controls. The tests write their own small
+sectors the same way. The sound's layers are builders too, configured before
+they render:
+
+```aether
+tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) drive(1.0) }
+```
+
+## Build, run, test
+
+Needs the Aether toolchain (`ae`, 0.975 used), and checkouts of ae3d and
+aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
+`AETHER_UI_ROOT` override).
+
+```sh
+./build.sh                         # build/low-water
+./build/low-water                  # --mission N --sector N --smoke --playtest --version --help
+./run.sh check                     # the rules: 26 checks
+./run.sh check_sound               # the sound: 3 checks
+./run.sh sim                       # the autopilot through every mission, headless
+./tests/run_specs.sh               # AetherUIDriver: 9 specs against the running game
+./build/low-water --smoke          # the autopilot plays all four missions in the window
+./build.sh tools/gallery.ae gallery && ./build/gallery build/shots
+```
+
+The score is read from `../assets/music` (`LOW_WATER_MUSIC` overrides).
+Progress is kept in `$XDG_DATA_HOME/low-water/progress.txt`.
+
+## Decisions about the original
+
+- **Controls**: the platform reports no Shift or Ctrl on their own, so a
+  shifted W sprints and C crouches; there is no pointer capture, so mouse-look
+  is by movement over the window and the Left/Right arrows turn; aim is a
+  right-click toggle (GAPS.md).
+- **HUD**: words are native text widgets laid over the 3D view (the
+  original drew a 5x7 bitmap font); bars, the crosshair and markers are drawn
+  on the canvas.
+- **Random numbers** come from the game's own generator, so a seed gives the
+  same run everywhere; runs do not match the SBCL build sample for sample.
+- **Q** goes to the campaign screen and says so (the original said "QUIT TO
+  TITLE").
+
+## What was run where
+
+macOS 27 (Apple M6, OpenGL 4.1 over Metal): every command above passes.
+Linux and Windows build paths are in `build.sh` (aether-ui's GTK4 and Win32
+backends) but have not been run.
+
+## Not ported yet
+
+- `--record` (video through ffmpeg), `--timing`'s frame report and
+  `--title-loop` (the README GIF).
+- `tools/sim-human.lisp`'s imperfect playthroughs (`make balance`).
+- The stencilled sector signs (they need the 5x7 font as geometry) and some
+  of the finer dressing (the burst main's torn plates, the lockers' papers).
+- The procedural shading is approximated with generated textures rather than
+  the original fragment shader's per-pixel patterns (wet puddles, tide
+  stains, edge wear).
+- Packaging (RPM, DEB, Windows installer).

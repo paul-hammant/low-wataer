@@ -1,0 +1,155 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Campaign progress: missions unlocked, best times, caches found, upgrades
+// earned, the difficulty and the two volumes. Kept in
+// $XDG_DATA_HOME/low-water/progress.txt (normally ~/.local/share/...), one
+// "name value" a line, written to a temporary file and renamed over the old
+// one so a crash never leaves half a save. Anything that does not read back
+// as a sane value falls back to its default.
+
+import std.fs
+import std.string
+import std.math
+import std.os (os_getenv)
+import lowwater.world
+import lowwater.game
+
+exports (Progress, progress_new, default_path, load, save, record_mission,
+         mission_unlocked, volume_gain, run_rank, format_time, MISSIONS)
+
+const MISSIONS = 4
+
+struct Progress {
+    unlocked: int
+    best: float[4]           // seconds, 0 for none
+    difficulty: Difficulty
+    caches: int[4]
+    upgrades: int            // world.UPGRADE_* bits
+    music_volume: int        // 0..10
+    effects_volume: int
+    path: string             // "" never saves (automated runs)
+}
+
+progress_new() -> *Progress {
+    p = heap.new(Progress)
+    p.unlocked = 1
+    p.difficulty = Difficulty.Standard
+    p.music_volume = 10
+    p.effects_volume = 10
+    p.path = ""
+    return p
+}
+
+default_path() -> string {
+    base = os_getenv("XDG_DATA_HOME")
+    if base == null || string.length(base) == 0 {
+        home = os_getenv("HOME")
+        if home == null { home = "." }
+        base = "${home}/.local/share"
+    }
+    return "${base}/low-water/progress.txt"
+}
+
+// Each line's name and the number after it.
+field(line: string) -> (string, string) {
+    n = string.length(line)
+    for i in 0..n {
+        if line[i] == 32 { return string.substring(line, 0, i), string.substring(line, i + 1, n) }
+    }
+    return line, ""
+}
+
+int_of(text: string, low: int, high: int, fallback: int) -> int {
+    v, err = string.to_int(text)
+    if err != "" || v < low || v > high { return fallback }
+    return v
+}
+
+// Progress read from PATH, or fresh progress where there is none or it does not read.
+load(path: string) -> *Progress {
+    p = progress_new()
+    p.path = path
+    text, err = fs.read(path)
+    if err != "" { return p }
+    start = 0
+    n = string.length(text)
+    for i in 0..(n + 1) {
+        if i < n && text[i] != 10 { continue }
+        line = string.substring(text, start, i)
+        start = i + 1
+        name, value = field(line)
+        if name == "unlocked" { p.unlocked = int_of(value, 1, MISSIONS, 1) }
+        if name == "difficulty" {
+            if value == "relaxed" { p.difficulty = Difficulty.Relaxed }
+            if value == "hard" { p.difficulty = Difficulty.Hard }
+        }
+        if name == "upgrades" { p.upgrades = int_of(value, 0, 15, 0) }
+        if name == "music-volume" { p.music_volume = int_of(value, 0, 10, 10) }
+        if name == "effects-volume" { p.effects_volume = int_of(value, 0, 10, 10) }
+        for m in 0..MISSIONS {
+            if name == "best-${m + 1}" {
+                t, terr = string.to_float(value)
+                if terr == "" && t > 0.0 { p.best[m] = t }
+            }
+            if name == "caches-${m + 1}" { p.caches[m] = int_of(value, 0, 99, 0) }
+        }
+    }
+    return p
+}
+
+// Write the progress; false when it could not be (a run that keeps no record
+// has no path, and is not an error).
+save(p: *Progress) -> bool {
+    if p.path == "" { return false }
+    difficulty = match p.difficulty { Relaxed -> "relaxed" Standard -> "standard" Hard -> "hard" }
+    text = "unlocked ${p.unlocked}\ndifficulty ${difficulty}\nupgrades ${p.upgrades}\n"
+    text = "${text}music-volume ${p.music_volume}\neffects-volume ${p.effects_volume}\n"
+    for m in 0..MISSIONS {
+        if p.best[m] > 0.0 { text = "${text}best-${m + 1} ${p.best[m]}\n" }
+        text = "${text}caches-${m + 1} ${p.caches[m]}\n"
+    }
+    _d = fs.mkdir_p(fs.path_dirname(p.path))
+    temp = "${p.path}.tmp"
+    if fs.write(temp, text) != "" { return false }
+    return fs.rename(temp, p.path) == ""
+}
+
+// A mission won in SECONDS with CACHES found: caches kept at their most, the
+// upgrade earned for finding them all, the best time, the next mission
+// unlocked. True when the time is a new best.
+record_mission(p: *Progress, c: *Campaign, mission: int, seconds: float, caches: int) -> bool {
+    m = world.mission_at(c, mission)
+    p.caches[mission] = math.max_int(p.caches[mission], caches)
+    total = world.mission_cache_count(m)
+    if total > 0 && p.caches[mission] >= total { p.upgrades = p.upgrades | m.upgrade }
+    record = p.best[mission] == 0.0 || seconds < p.best[mission]
+    if record { p.best[mission] = seconds }
+    p.unlocked = math.min_int(MISSIONS, math.max_int(p.unlocked, mission + 2))
+    return record
+}
+
+mission_unlocked(p: *Progress, c: *Campaign, i: int) -> bool {
+    return i < p.unlocked && world.mission_playable(c, i)
+}
+
+// A volume setting of 0..10 as a gain: (n/10) squared.
+volume_gain(step: int) -> float {
+    v = (step as float) / 10.0
+    return v * v
+}
+
+run_rank(seconds: float, deaths: int, accuracy: float) -> string {
+    if deaths == 0 && seconds < 600.0 && accuracy > 0.6 { return "S  FLOODMASTER" }
+    if deaths <= 1 && accuracy > 0.45 { return "A  SEAWALL" }
+    if deaths <= 3 { return "B  RUNNER" }
+    return "C  SURVIVOR"
+}
+
+format_time(seconds: float) -> string {
+    s = math.round(seconds) as int
+    secs = s % 60
+    pad = ""
+    if secs < 10 { pad = "0" }
+    return "${s / 60}:${pad}${secs}"
+}

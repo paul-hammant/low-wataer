@@ -1,0 +1,2174 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The simulation: the runner, the machines, the water and the campaign's
+// rules, stepped a frame at a time by `step`. Nothing here draws, plays a
+// sound or reads a key. A step says what happened in `events` (for the sound
+// and the music) and `effects` (for the picture), and the frame's input comes
+// in as a `Controls` value, so the same rules run under a window, a test or
+// the autopilot.
+//
+// Ported from src/game.lisp; the function names follow the Lisp's.
+
+import std.math
+import std.string
+import lowwater.world
+
+exports (
+    Game, GameState, GameEvent, Effect, Controls, Pickup, CacheMark,
+    Ev, Fx, Weapon, Status, Finale, Panel, Difficulty, Loot,
+    begin_mission, retry_game, skip_to_sector, step, set_checkpoint,
+    current_mission, current_sector, sector_count, last_sector, eye_height,
+    holding_machines, threats_remain, obstacles, available_panel, terminal_log,
+    water_depth, local_water, head_under, wade_factor, flood_rate, wave_incoming,
+    transit_fade, hatch_locked, finale_locked, loaded_rounds, reserve_rounds,
+    magazine_size, reload_duration, upgraded, machine_active, machine_block,
+    weak_point, warden_front, rig_core_position, rig_phase, rig_beam_angles,
+    ground_height, move_actor, path_toward, clear_line, trace_shot, ray_hit_wall,
+    damage_machine, damage_player, mission_cache_count_found, has_event, cache_found,
+    in_lock, lock_sealed, burst_flow, can_reach, near, sheltered, rand, controls,
+    difficulty_label, difficulty_flood, difficulty_damage, weapon_label,
+    TRANSIT_TIME, PUMP_RECHARGE, WAVE_WARNING, EEL_DEPTH, DROWN_MARGIN
+)
+
+const TRANSIT_TIME = 1.6       // seconds from opening the exit hatch to the next sector
+const EEL_DEPTH = 0.45         // water an eel needs to swim in, in metres
+const DROWN_MARGIN = 0.05      // water this close below the eye means the head is under
+const PUMP_RECHARGE = 40.0     // seconds before a main control can run the pumps again
+const WAVE_WARNING = 3.0       // seconds of warning before a wave breaks over the deck
+const WAVE_SPEED = 9.0
+const SENTINEL_TURN_RATE = 4.0
+const TAU = 6.28318530717959
+
+enum Ev {
+    Checkpoint, Victory, Defeat, Gate, Hatch, MachineDeath, Hit, Crit, CoreBurst, RigDown,
+    Shot, CarbineShot, ScatterShot, HarpoonShot, DryFire, Reload, Switch, Shield, Impact,
+    Pickup, Damage, Warning, SentinelWarning, CrawlerStep, SkitterStep, Pounce, Slam,
+    DroneFire, BeamCut, Emerge, EelStrike, SentinelFire, Surge, Flood, Drain, FloodAlarm,
+    WaveWarning, Wave, WaveHit, Jump, Land, Footstep, FootstepWater, Breaker
+}
+
+enum Fx {
+    Explode, ShotSplash, Bubbles, ShieldSpark, Hit, Crit, Impact, Muzzle, Pickup,
+    Pounce, Windup, Lunge, Skid, Stagger, Slam, Bolt, Emerge, Beam, BeamCut, Reserve,
+    Surge, WaveHit, Short, Valve, Breaker, Gate, Splash
+}
+
+enum Weapon { Sidearm, Carbine, Scatter, Harpoon }
+enum Status { Playing, Won, Lost }
+enum Finale { NoFinale, Defend, Purge, Reserve, Ready }
+enum Difficulty { Relaxed, Standard, Hard }
+enum Loot { Ammo, Repair }
+enum Panel {
+    NoPanel, Breaker, ValveFill, ValveDrain, Pumps, PumpsLocked, PumpsCharging,
+    Gate, GateLocked, Sealed, HatchSealed, Evacuation
+}
+
+// What happened, for the sound: a kind and, for most, where.
+struct GameEvent {
+    kind: Ev
+    placed: bool
+    x: float
+    z: float
+}
+
+// What to show, for the picture. The six numbers are the kind's own (a point,
+// two points, a point and a direction); N is a weapon, machine kind or loot.
+struct Effect {
+    kind: Fx
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+    n: int
+    flag: bool
+}
+
+struct Pickup {
+    kind: Loot
+    x: float
+    z: float
+}
+
+struct CacheMark {
+    sector: int
+    x: float
+    z: float
+}
+
+// One frame's input. WEAPON is -1 for no change, else a Weapon.
+struct Controls {
+    forward: float
+    strafe: float
+    mouse_x: float
+    mouse_y: float
+    fire: bool
+    interact: bool
+    reload: bool
+    sprint: bool
+    crouch: bool
+    jump: bool
+    aim: bool
+    weapon: int
+}
+
+// Everything about a run that is a plain value, so a checkpoint is a copy of it.
+struct GameState {
+    mission: int
+    difficulty: Difficulty
+    x: float
+    z: float
+    yaw: float
+    pitch: float
+    feet: float
+    rise_speed: float
+    stance: float
+    aim: float
+    sprinting: bool
+    sector_index: int
+    breakers_reset: int
+    health: int
+    warning_x: float
+    warning_z: float
+    gate_open: bool
+    status: Status
+    shot_time: float
+    intensity: int
+    finale: Finale
+    purge_time: float
+    checkpoint_message_time: float
+    weapon: Weapon
+    sidearm_rounds: int
+    carbine_rounds: int
+    scatter_rounds: int
+    has_scatter: bool
+    reload_time: float
+    burst_left: int
+    flash_time: float
+    hit_time: float
+    kill_time: float
+    time: float
+    water_level: float
+    gate_time: float
+    shake: float
+    damage_time: float
+    damage_x: float
+    damage_z: float
+    calm_time: float
+    stride: float
+    bob: float
+    notice_time: float
+    sector_time: float
+    rng: long
+    carbine_reserve: int
+    scatter_reserve: int
+    has_harpoon: bool
+    harpoon_rounds: int
+    harpoon_reserve: int
+    upgrades: int
+    crit_time: float
+    crits: int
+    pickup_time: float
+    in_transit: bool
+    transit: float
+    // The storm surge: FLOOD is the depth over the deck. It rises all the
+    // time; pumps drain it for PUMPING seconds; surges add SURGE_RISE in a rush.
+    flood: float
+    pumping: float
+    surge_time: float
+    surge_rise: float
+    pump_cooldown: float
+    flood_warned: bool
+    drowning: float
+    drowned: bool
+    lock_level: float
+    lock_filling: bool
+    // Storm-deck waves: seconds to the next, where its front is, which way it runs.
+    wave_time: float
+    has_wave: bool
+    wave_front: float
+    wave_dir: float
+    wave_struck: bool
+    push_x: float
+    push_z: float
+    // Shots fired and rounds that struck a machine, for the results' accuracy.
+    shots: int
+    shots_hit: int
+}
+
+struct Game {
+    using st: GameState
+    campaign: *Campaign
+    machines: Machine[]
+    pickups: Pickup[]
+    caches_found: CacheMark[]
+    events: GameEvent[]
+    effects: Effect[]
+    // Skitters the rig launched this frame, joined to the machines after its loop.
+    spawned: Machine[]
+    notice: string
+    pickup_text: string
+    // The run as it was at the last checkpoint (*Game), or null.
+    checkpoint: ptr
+}
+
+// ------------------------------------------------------------ small things
+
+controls() -> Controls { return Controls { weapon: -1 } }
+
+difficulty_label(d: Difficulty) -> string {
+    return match d { Relaxed -> "RELAXED" Standard -> "STANDARD" Hard -> "HARD" }
+}
+difficulty_flood(d: Difficulty) -> float {
+    return match d { Relaxed -> 0.7 Standard -> 1.0 Hard -> 1.25 }
+}
+difficulty_damage(d: Difficulty) -> float {
+    return match d { Relaxed -> 0.6 Standard -> 1.0 Hard -> 1.35 }
+}
+weapon_label(w: Weapon) -> string {
+    return match w { Sidearm -> "SIDEARM" Carbine -> "BURST CARBINE" Scatter -> "SCATTERGUN" Harpoon -> "HARPOON GUN" }
+}
+
+// A generator of the game's own (xorshift64*), so a seed gives the same run
+// everywhere, and a checkpoint carries it.
+rand(g: *Game) -> float {
+    x = g.rng
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    g.rng = x
+    v = (x * 2685821657736338717) >> 11
+    if v < 0 { v = -v }
+    return ((v % 16777216) as float) / 16777216.0
+}
+
+approach_value(value: float, target: float, change: float) -> float {
+    if value < target { return math.min_float(target, value + change) }
+    return math.max_float(target, value - change)
+}
+
+// Wrap an angle to -pi..pi.
+wrap(a: float) -> float {
+    r = a + world.PI
+    r = r - TAU * math.floor(r / TAU)
+    return r - world.PI
+}
+
+sq(x: float) -> float { return x * x }
+
+emit(g: *Game, kind: Ev) { g.events.push(GameEvent { kind: kind }) }
+emit_at(g: *Game, kind: Ev, x: float, z: float) { g.events.push(GameEvent { kind: kind, placed: true, x: x, z: z }) }
+
+has_event(g: *Game, kind: Ev) -> bool {
+    for e in g.events {
+        if e.kind == kind { return true }
+    }
+    return false
+}
+
+effect(g: *Game, kind: Fx, a: float, b: float, c: float, d: float, e: float, f: float, n: int, flag: bool) {
+    g.effects.push(Effect { kind: kind, a: a, b: b, c: c, d: d, e: e, f: f, n: n, flag: flag })
+}
+effect_at(g: *Game, kind: Fx, x: float, z: float) { effect(g, kind, x, z, 0.0, 0.0, 0.0, 0.0, 0, false) }
+
+eye_height(g: *Game) -> float { return g.feet + g.stance }
+
+current_mission(g: *Game) -> *Mission { return world.mission_at(g.campaign, g.mission) }
+current_sector(g: *Game) -> *Sector { return world.sector_at(current_mission(g), g.sector_index) }
+sector_count(g: *Game) -> int { return world.sector_count(current_mission(g)) }
+last_sector(g: *Game) -> bool { return g.sector_index + 1 == sector_count(g) }
+
+upgraded(g: *Game, which: int) -> bool { return (g.upgrades & which) != 0 }
+
+// ------------------------------------------------------------ runs and checkpoints
+
+new_game(c: *Campaign) -> *Game {
+    g = heap.new(Game)
+    g.campaign = c
+    g.difficulty = Difficulty.Standard
+    g.x = 4.0
+    g.z = -1.0
+    g.stance = 1.45
+    g.health = 100
+    g.warning_x = 5.6
+    g.warning_z = -8.1
+    g.status = Status.Playing
+    g.weapon = Weapon.Sidearm
+    g.sidearm_rounds = 8
+    g.carbine_rounds = 18
+    g.scatter_rounds = 5
+    g.water_level = 1.0
+    g.rng = 4242
+    g.carbine_reserve = 36
+    g.harpoon_rounds = 1
+    g.surge_time = 24.0
+    g.wave_time = 16.0
+    g.wave_dir = 1.0
+    g.notice = ""
+    g.pickup_text = ""
+    return g
+}
+
+copy_game(g: *Game) -> *Game {
+    c = heap.new(Game)
+    c.st = g.st
+    c.campaign = g.campaign
+    for m in g.machines { c.machines.push(m) }
+    for p in g.pickups { c.pickups.push(p) }
+    for k in g.caches_found { c.caches_found.push(k) }
+    c.notice = g.notice
+    c.pickup_text = g.pickup_text
+    return c
+}
+
+free_game(g: *Game) {
+    if g.checkpoint != null { free_game(g.checkpoint as *Game) }
+    heap.free(g)
+}
+
+copy_sector_machines(g: *Game, ms: Machine[]) {
+    g.machines = make([]Machine, 0)
+    for m in ms { g.machines.push(m) }
+}
+
+set_checkpoint(g: *Game) {
+    snap = copy_game(g)
+    snap.checkpoint_message_time = 0.0
+    if g.checkpoint != null { free_game(g.checkpoint as *Game) }
+    g.checkpoint = snap as ptr
+    g.checkpoint_message_time = 2.0
+    emit(g, Ev.Checkpoint)
+}
+
+// A fresh game at the start of mission INDEX, carrying any upgrades earned.
+begin_mission(c: *Campaign, index: int, difficulty: Difficulty, upgrades: int) -> *Game {
+    g = new_game(c)
+    g.difficulty = difficulty
+    g.upgrades = upgrades
+    g.mission = index
+    s = current_sector(g)
+    copy_sector_machines(g, s.machines)
+    if index == 0 { return g }
+    g.yaw = world.PI
+    // Later missions begin with the full arsenal; the harpoon gun is carried
+    // on from the tidal locks.
+    g.has_scatter = true
+    g.scatter_reserve = 10
+    g.weapon = Weapon.Carbine
+    g.has_harpoon = index >= 2
+    if index >= 2 { g.harpoon_reserve = 6 }
+    g.x = s.start.x
+    g.z = s.start.z
+    set_checkpoint(g)
+    g.events = make([]GameEvent, 0)
+    return g
+}
+
+// After a loss: back to the checkpoint, never on the edge of death, or the
+// mission again from its start.
+retry_game(g: *Game) -> *Game {
+    if g.checkpoint != null && g.status == Status.Lost {
+        snapshot = g.checkpoint as *Game
+        r = copy_game(snapshot)
+        r.health = math.max_int(r.health, 70)
+        r.flood = math.min_float(r.flood, 0.4)
+        r.drowning = 0.0
+        r.flood_warned = false
+        r.checkpoint = copy_game(snapshot) as ptr
+        r.checkpoint_message_time = 2.0
+        return r
+    }
+    return begin_mission(g.campaign, g.mission, g.difficulty, g.upgrades)
+}
+
+// Move to the start of sector INDEX, carrying the weapons a runner would have
+// recovered on the way.
+skip_to_sector(g: *Game, index: int) -> *Game {
+    if index > 0 {
+        g.sector_index = index - 1
+        advance_sector(g)
+        m = current_mission(g)
+        if m.scatter_sector >= 0 && index > m.scatter_sector && !g.has_scatter {
+            g.has_scatter = true
+            g.scatter_reserve = 10
+        }
+        if m.harpoon_sector >= 0 && index > m.harpoon_sector && !g.has_harpoon {
+            g.has_harpoon = true
+            g.harpoon_reserve = 6
+        }
+    }
+    return g
+}
+
+// How many machines still hold the sector's hatch: eels never hold one,
+// since draining their water escapes them.
+holding_machines(g: *Game) -> int {
+    n = 0
+    for m in g.machines {
+        if m.health > 0 && m.kind != MachineKind.Eel { n = n + 1 }
+    }
+    return n
+}
+
+threats_remain(g: *Game) -> bool { return holding_machines(g) > 0 }
+
+// Lock gates shut while the chamber is filling or holds water.
+lock_sealed(g: *Game) -> bool { return g.lock_filling || g.lock_level > 0.02 }
+
+obstacles(g: *Game) -> WorldBox[] {
+    s = current_sector(g)
+    out = make([]WorldBox, 0)
+    if !g.gate_open { out.push(s.gate) }
+    if s.lock_doors.len > 0 && lock_sealed(g) {
+        for d in s.lock_doors { out.push(d) }
+    }
+    for w in s.walls { out.push(w) }
+    return out
+}
+
+advance_sector(g: *Game) {
+    if last_sector(g) {
+        g.status = Status.Won
+        g.intensity = 0
+        emit(g, Ev.Victory)
+        return
+    }
+    g.sector_index = g.sector_index + 1
+    s = current_sector(g)
+    g.x = s.start.x
+    g.z = s.start.z
+    copy_sector_machines(g, s.machines)
+    g.gate_open = false
+    g.breakers_reset = 0
+    g.finale = Finale.NoFinale
+    g.purge_time = 0.0
+    g.yaw = world.PI
+    g.pitch = 0.0
+    g.intensity = 0
+    g.feet = 0.0
+    g.rise_speed = 0.0
+    g.aim = 0.0
+    g.stance = 1.45
+    g.reload_time = 0.0
+    g.shot_time = 0.0
+    g.burst_left = 0
+    g.flash_time = 0.0
+    g.hit_time = 0.0
+    g.water_level = 1.0
+    g.gate_time = 0.0
+    g.damage_time = 0.0
+    g.sector_time = 0.0
+    g.pickups = make([]Pickup, 0)
+    g.flood = 0.0
+    g.pumping = 0.0
+    g.surge_rise = 0.0
+    g.surge_time = 20.0
+    g.flood_warned = false
+    g.drowning = 0.0
+    g.pump_cooldown = 0.0
+    g.lock_level = 0.0
+    g.lock_filling = false
+    g.wave_time = 16.0
+    g.has_wave = false
+    g.health = math.max_int(66, g.health)
+    m = current_mission(g)
+    if g.sector_index == m.harpoon_sector && !g.has_harpoon {
+        g.has_harpoon = true
+        g.harpoon_reserve = 6
+        g.notice = "HARPOON GUN RECOVERED  -  PRESS 4"
+        g.notice_time = 5.0
+    }
+    if g.sector_index == m.scatter_sector && !g.has_scatter {
+        g.has_scatter = true
+        g.scatter_reserve = 10
+        g.notice = "SCATTERGUN RECOVERED  -  PRESS 3"
+        g.notice_time = 5.0
+    }
+    set_checkpoint(g)
+    emit(g, Ev.Gate)
+}
+
+// Walk the runner through the open exit hatch, then into the next sector.
+update_transit(g: *Game, dt: float) {
+    g.transit = g.transit + dt
+    t = g.transit
+    face = current_sector(g).exit_face
+    fx = face[0]
+    fz = face[1]
+    nx = face[2]
+    nz = face[3]
+    yaw = math.atan2(-nx, nz)
+    k = math.min_float(1.0, dt * 4.0)
+    g.yaw = g.yaw + k * wrap(yaw - g.yaw)
+    g.pitch = g.pitch * (1.0 - k)
+    g.aim = 0.0
+    g.sprinting = false
+    if t > 0.45 {
+        // Through the doorway as the leaf clears.
+        tx = fx - nx * 0.15
+        tz = fz - nz * 0.15
+        stride = math.min_float(1.0, dt * 2.6)
+        g.x = g.x + stride * (tx - g.x)
+        g.z = g.z + stride * (tz - g.z)
+        g.bob = g.bob + dt * 5.0
+    }
+    if t >= TRANSIT_TIME {
+        g.in_transit = false
+        g.transit = 0.0
+        advance_sector(g)
+    }
+}
+
+// The screen fade for the hatch: out through the door, in on arrival.
+transit_fade(g: *Game) -> float {
+    out = 0.0
+    if g.in_transit { out = math.min_float(1.0, math.max_float(0.0, (g.transit - 0.7) / 0.8)) }
+    arrive = 0.0
+    if g.sector_index > 0 && g.sector_time < 0.7 { arrive = 1.0 - g.sector_time / 0.7 }
+    return math.max_float(out, arrive)
+}
+
+// ------------------------------------------------------------ moving and seeing
+
+// Slide X Z by DX DZ against the walls. Anything whose top is within a step
+// of FEET can be walked onto; an actor already brushing a ledge it dropped
+// from may step clear.
+move_actor(g: *Game, x: float, z: float, dx: float, dz: float, radius: float, feet: float) -> (float, float) {
+    walls = obstacles(g)
+    nx = x
+    nz = z
+    blocked_x = false
+    blocked_z = false
+    for w in walls {
+        if world.wbox_top(w) <= feet + world.STEP_HEIGHT || world.overlaps(x, z, radius, w) { continue }
+        if world.overlaps(x + dx, z, radius, w) { blocked_x = true }
+    }
+    if !blocked_x { nx = x + dx }
+    for w in walls {
+        if world.wbox_top(w) <= feet + world.STEP_HEIGHT || world.overlaps(x, z, radius, w) { continue }
+        if world.overlaps(nx, z + dz, radius, w) { blocked_z = true }
+    }
+    if !blocked_z { nz = z + dz }
+    return nx, nz
+}
+
+in_lock(g: *Game, x: float, z: float) -> bool {
+    for l in current_sector(g).locks {
+        if world.overlaps(x, z, 0.0, l) { return true }
+    }
+    return false
+}
+
+// The height of whatever the runner would stand on at X Z: the floor, the
+// top of a platform no higher than a step above FEET, or a flooded lock's surface.
+ground_height(g: *Game, x: float, z: float, feet: float) -> float {
+    ground = 0.0
+    if in_lock(g, x, z) { ground = math.max_float(0.0, g.lock_level - world.FLOAT_DEPTH) }
+    for w in obstacles(g) {
+        top = world.wbox_top(w)
+        if top < 2.0 && top <= feet + world.STEP_HEIGHT && top > ground && world.overlaps(x, z, 0.12, w) {
+            ground = top
+        }
+    }
+    return ground
+}
+
+machine_block(m: *Machine) -> WorldBox {
+    height = world.machine_height(m)
+    w = match m.kind {
+        Crawler -> 0.85
+        Sentinel -> 0.72
+        Warden -> 1.1
+        Eel -> 0.55
+        Drone -> 0.75
+        Rig -> 3.6
+        Skitter -> 0.6
+    }
+    d = w
+    if m.kind == MachineKind.Sentinel { d = 0.64 }
+    y = 0.5 * height
+    if m.kind == MachineKind.Eel || m.kind == MachineKind.Drone { y = m.lift }
+    return world.box(m.x, y, m.z, w, height, d, 4)
+}
+
+local_water(g: *Game, x: float, z: float) -> float {
+    if g.lock_level > 0.0 && in_lock(g, x, z) { return math.max_float(g.flood, g.lock_level) }
+    return g.flood
+}
+
+eel_water(g: *Game, x: float, z: float) -> bool { return local_water(g, x, z) > EEL_DEPTH }
+
+// Alive, and not lying dormant waiting for its ambush. Eels are out only
+// where the water is deep enough to hide them.
+machine_active(g: *Game, m: *Machine) -> bool {
+    if m.health <= 0 { return false }
+    if m.kind == MachineKind.Eel { return eel_water(g, m.x, m.z) }
+    return m.delay == 0.0 || (g.gate_open && g.gate_time >= m.delay)
+}
+
+// Does the point X Z lie on the shielded face of a warden?
+warden_front(m: *Machine, x: float, z: float) -> bool {
+    return (x - m.x) * math.sin(m.yaw) + (z - m.z) * -math.cos(m.yaw) > 0.25
+}
+
+const RIG_CORE_ANGLES[] = [-1.05, 1.05, 3.1416]
+
+rig_core_position(m: *Machine, index: int) -> (float, float, float) {
+    a = m.yaw + RIG_CORE_ANGLES[index]
+    return m.x + 1.62 * math.sin(a), 1.45, m.z - 1.62 * math.cos(a)
+}
+
+// The index of a living core near X Y Z on the rig, or -1.
+rig_core_at(m: *Machine, x: float, y: float, z: float) -> int {
+    for i in 0..3 {
+        if m.cores[i] > 0 {
+            cx, cy, cz = rig_core_position(m, i)
+            if sq(x - cx) + sq(y - cy) + sq(z - cz) < 0.62 * 0.62 { return i }
+        }
+    }
+    return -1
+}
+
+// A warden's shield turns rounds striking its face unless it is venting; the
+// rig's armour turns everything but a round into one of its living cores.
+shield_blocks(m: *Machine, x: float, z: float, y: float) -> bool {
+    if m.kind == MachineKind.Warden { return m.mode != Mode.Vent && warden_front(m, x, z) }
+    if m.kind == MachineKind.Rig {
+        m.struck = rig_core_at(m, x, y, z)
+        return m.struck < 0
+    }
+    return false
+}
+
+// Does a round striking M at X Y Z land on its weak point? The crawler's
+// sensor bar faces its prey; the sentinel's optic head is exposed; the
+// warden's core sits in its back, open from the front only while it vents.
+weak_point(m: *Machine, x: float, y: float, z: float) -> bool {
+    return match m.kind {
+        Sentinel -> y > 1.3
+        Warden -> m.mode == Mode.Vent || !warden_front(m, x, z)
+        Crawler -> crawler_sensor(m, x, y, z)
+        _ -> false
+    }
+}
+
+crawler_sensor(m: *Machine, x: float, y: float, z: float) -> bool {
+    sx = m.x + 0.55 * math.sin(m.yaw)
+    sz = m.z - 0.55 * math.cos(m.yaw)
+    return sq(x - sx) + sq(y - 0.86) + sq(z - sz) < 0.42 * 0.42
+}
+
+// ------------------------------------------------------------ weapons
+
+magazine_size(w: Weapon, g: *Game) -> int {
+    return match w {
+        Sidearm -> 8
+        Carbine -> if upgraded(g, world.UPGRADE_MAGAZINE) { 24 } else { 18 }
+        Scatter -> 5
+        Harpoon -> 1
+    }
+}
+
+loaded_rounds(g: *Game) -> int {
+    return match g.weapon {
+        Sidearm -> g.sidearm_rounds
+        Carbine -> g.carbine_rounds
+        Scatter -> g.scatter_rounds
+        Harpoon -> g.harpoon_rounds
+    }
+}
+
+set_loaded(g: *Game, rounds: int) {
+    match g.weapon {
+        Sidearm -> { g.sidearm_rounds = rounds }
+        Carbine -> { g.carbine_rounds = rounds }
+        Scatter -> { g.scatter_rounds = rounds }
+        Harpoon -> { g.harpoon_rounds = rounds }
+    }
+}
+
+reload_duration(w: Weapon, g: *Game) -> float {
+    base = match w { Sidearm -> 0.7 Carbine -> 1.0 Scatter -> 1.45 Harpoon -> 1.1 }
+    if upgraded(g, world.UPGRADE_QUICK_RELOAD) { return base * 0.7 }
+    return base
+}
+
+reserve_rounds(g: *Game, w: Weapon) -> int {
+    return match w {
+        Sidearm -> 1000000000
+        Carbine -> g.carbine_reserve
+        Scatter -> g.scatter_reserve
+        Harpoon -> g.harpoon_reserve
+    }
+}
+
+draw_reserve(g: *Game, w: Weapon, rounds: int) {
+    match w {
+        Sidearm -> {}
+        Carbine -> { g.carbine_reserve = g.carbine_reserve - rounds }
+        Scatter -> { g.scatter_reserve = g.scatter_reserve - rounds }
+        Harpoon -> { g.harpoon_reserve = g.harpoon_reserve - rounds }
+    }
+}
+
+// Destroyed machines shed salvage: ammunition packs and repair cells.
+drop_salvage(g: *Game, m: *Machine) {
+    roll = rand(g)
+    kind = -1
+    match m.kind {
+        Sentinel -> { kind = if roll < 0.5 { 1 } else { 0 } }
+        Crawler -> { kind = if roll < 0.3 { 1 } else { 0 } }
+        Skitter -> { if roll < 0.25 { kind = 1 } else if roll < 0.6 { kind = 0 } }
+        Warden -> { kind = if roll < 0.5 { 1 } else { 0 } }
+        Eel -> { if roll < 0.4 { kind = 1 } }
+        Drone -> { if roll < 0.4 { kind = 0 } }
+        Rig -> {}
+    }
+    if kind == 0 { g.pickups.push(Pickup { kind: Loot.Ammo, x: m.x, z: m.z }) }
+    if kind == 1 { g.pickups.push(Pickup { kind: Loot.Repair, x: m.x, z: m.z }) }
+}
+
+destroy_machine(g: *Game, m: *Machine) {
+    m.health = 0
+    m.dead_time = 0.0
+    m.charging = false
+    m.mode = Mode.Idle
+    s = 0.35
+    if m.kind == MachineKind.Skitter { s = 0.15 }
+    g.shake = math.max_float(g.shake, s)
+    g.kill_time = 0.4
+    emit_at(g, Ev.MachineDeath, m.x, m.z)
+    effect(g, Fx.Explode, m.x, m.z, 0.0, 0.0, 0.0, 0.0, m.kind as int, false)
+    drop_salvage(g, m)
+}
+
+// Is the ray from X Y Z along DX DY DZ stopped by a wall, floor or ceiling
+// within LIMIT? Returns the distance, or LIMIT.
+ray_hit_wall(g: *Game, x: float, y: float, z: float, dx: float, dy: float, dz: float, limit: float) -> float {
+    closest = limit
+    for w in obstacles(g) {
+        hit = world.ray_box(x, y, z, dx, dy, dz, w, closest)
+        if hit >= 0.0 { closest = hit }
+    }
+    return closest
+}
+
+// Fire one ray from the eye. Returns the index of the machine hit (-1 for
+// none) and whether the round found its weak point. SKIP is a machine a
+// piercing round has already gone through.
+trace_shot(g: *Game, yaw: float, pitch: float, skip: int) -> (int, bool) {
+    dx = math.sin(yaw) * math.cos(pitch)
+    dy = math.sin(pitch)
+    dz = -(math.cos(yaw) * math.cos(pitch))
+    x = g.x
+    y = eye_height(g)
+    z = g.z
+    closest = 20.0
+    target = -1
+    wall_hit = false
+    for w in obstacles(g) {
+        hit = world.ray_box(x, y, z, dx, dy, dz, w, closest)
+        if hit >= 0.0 {
+            closest = hit
+            wall_hit = true
+        }
+    }
+    if !wall_hit {
+        // Floor and ceiling stop rounds too.
+        if dy < -0.001 {
+            hit = -y / dy
+            if hit < closest {
+                closest = hit
+                wall_hit = true
+            }
+        } else if dy > 0.001 && !world.open_sky(current_sector(g)) {
+            hit = (3.2 - y) / dy
+            if hit < closest {
+                closest = hit
+                wall_hit = true
+            }
+        }
+    }
+    for i in 0..g.machines.len {
+        if i == skip || !machine_active(g, &g.machines[i]) { continue }
+        hit = world.ray_box(x, y, z, dx, dy, dz, machine_block(&g.machines[i]), closest)
+        if hit >= 0.0 && hit < closest {
+            closest = hit
+            target = i
+        }
+    }
+    hx = x + dx * closest
+    hy = y + dy * closest
+    hz = z + dz * closest
+    crit = false
+    if target >= 0 { crit = weak_point(&g.machines[target], hx, hy, hz) }
+    flood = g.flood
+    if flood > 0.02 {
+        // Where the round runs underwater: from the surface (or the muzzle,
+        // if the runner is under) to what it strikes or until it breaks the surface.
+        entry = -1.0
+        if y <= flood {
+            entry = math.min_float(0.9, 0.5 * closest)
+        } else if dy < -0.001 {
+            entry = (flood - y) / dy
+        }
+        leave = closest
+        if y <= flood && dy > 0.001 { leave = math.min_float(closest, (flood - y) / dy) }
+        if entry >= 0.0 && entry < closest {
+            if y > flood { effect(g, Fx.ShotSplash, x + dx * entry, flood, z + dz * entry, 0.0, 0.0, 0.0, 0, false) }
+            effect(g, Fx.Bubbles, x + dx * entry, y + dy * entry, z + dz * entry,
+                   x + dx * leave, y + dy * leave, z + dz * leave, 0, false)
+        }
+    }
+    if target >= 0 && shield_blocks(&g.machines[target], hx, hz, hy) {
+        // Turned by the shield: sparks and a clang, no damage.
+        effect(g, Fx.ShieldSpark, hx, hy, hz, dx, dz, 0.0, 0, false)
+        emit_at(g, Ev.Shield, hx, hz)
+        target = -1
+        crit = false
+        wall_hit = false
+    }
+    if target >= 0 {
+        k = Fx.Hit
+        if crit { k = Fx.Crit }
+        effect(g, k, hx, hy, hz, dx, dz, 0.0, 0, false)
+    } else if wall_hit {
+        effect(g, Fx.Impact, hx, hy, hz, dx, dz, 0.0, 0, false)
+        emit_at(g, Ev.Impact, hx, hz)
+    }
+    return target, crit
+}
+
+// A round into one of the rig's coolant cores; when a core gives out it
+// bursts, and the rig grows more desperate.
+damage_rig(g: *Game, m: *Machine, amount: int) {
+    core = m.struck
+    if core < 0 || m.cores[core] <= 0 { return }
+    m.cores[core] = math.max_int(0, m.cores[core] - amount)
+    m.health = m.cores[0] + m.cores[1] + m.cores[2]
+    m.hit_time = 0.1
+    g.hit_time = 0.12
+    emit_at(g, Ev.Hit, m.x, m.z)
+    if m.cores[core] == 0 {
+        cx, _cy, cz = rig_core_position(m, core)
+        effect(g, Fx.Explode, cx, cz, 0.0, 0.0, 0.0, 0.0, MachineKind.Sentinel as int, false)
+        emit_at(g, Ev.CoreBurst, cx, cz)
+        g.shake = math.max_float(g.shake, 0.5)
+    }
+    if m.health == 0 {
+        destroy_machine(g, m)
+        emit(g, Ev.RigDown)
+    }
+}
+
+damage_machine(g: *Game, index: int, amount: int, crit: bool) {
+    m = &g.machines[index]
+    g.shots_hit = g.shots_hit + 1
+    if m.kind == MachineKind.Rig {
+        damage_rig(g, m, amount)
+        return
+    }
+    if m.health <= 0 { return }
+    m.health = math.max_int(0, m.health - amount)
+    m.hit_time = 0.1
+    g.hit_time = 0.12
+    m.alert = true
+    emit_at(g, Ev.Hit, m.x, m.z)
+    if crit {
+        g.crit_time = 0.2
+        g.crits = g.crits + 1
+        emit_at(g, Ev.Crit, m.x, m.z)
+    }
+    if m.health == 0 {
+        destroy_machine(g, m)
+    } else if crit && m.kind == MachineKind.Warden && m.mode == Mode.Windup {
+        // A round into the core as it rears up staggers it into a vent.
+        m.mode = Mode.Vent
+        m.mode_time = 1.4
+        m.attack_time = 2.6
+        effect_at(g, Fx.Stagger, m.x, m.z)
+    } else if crit && m.kind == MachineKind.Crawler && (m.mode == Mode.Windup || m.mode == Mode.Pounce) {
+        // A round through the sensor breaks a crawler's pounce.
+        m.mode = Mode.Recover
+        m.mode_time = 0.9
+        m.attack_time = 1.6
+        effect_at(g, Fx.Stagger, m.x, m.z)
+    } else if m.kind == MachineKind.Crawler || m.kind == MachineKind.Skitter {
+        // Rounds stagger crawlers and skitters briefly.
+        m.attack_time = math.max_float(m.attack_time, 0.25)
+    }
+}
+
+jitter(g: *Game, spread: float) -> float { return spread * (rand(g) * 2.0 - 1.0) }
+
+fire_shot(g: *Game) {
+    w = g.weapon
+    g.shots = g.shots + 1
+    match w {
+        Sidearm -> { emit(g, Ev.Shot) }
+        Carbine -> { emit(g, Ev.CarbineShot) }
+        Scatter -> { emit(g, Ev.ScatterShot) }
+        Harpoon -> { emit(g, Ev.HarpoonShot) }
+    }
+    effect(g, Fx.Muzzle, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, w as int, false)
+    g.shake = g.shake + match w { Sidearm -> 0.06 Carbine -> 0.05 Scatter -> 0.22 Harpoon -> 0.14 }
+    if w == Weapon.Harpoon {
+        // A heavy bolt that runs on through its first mark into a second.
+        first, _c1 = trace_shot(g, g.yaw, g.pitch, -1)
+        if first >= 0 {
+            dmg = 5
+            if g.machines[first].kind == MachineKind.Eel { dmg = 10 }
+            damage_machine(g, first, dmg, false)
+            second, _c2 = trace_shot(g, g.yaw, g.pitch, first)
+            if second >= 0 {
+                dmg2 = 3
+                if g.machines[second].kind == MachineKind.Eel { dmg2 = 6 }
+                damage_machine(g, second, dmg2, false)
+            }
+        }
+        return
+    }
+    if w == Weapon.Scatter {
+        choke = 1.0
+        if upgraded(g, world.UPGRADE_CHOKE) { choke = 0.7 }
+        spread = choke * (0.075 - 0.025 * g.aim)
+        hits = make([]int, g.machines.len)
+        crits = make([]int, g.machines.len)
+        for _p in 0..7 {
+            t, c = trace_shot(g, g.yaw + jitter(g, spread), g.pitch + jitter(g, 0.7 * spread), -1)
+            if t >= 0 {
+                hits[t] = hits[t] + 1
+                if c { crits[t] = crits[t] + 1 }
+            }
+        }
+        for i in 0..hits.len {
+            if hits[i] > 0 { damage_machine(g, i, hits[i] + crits[i], crits[i] > 0) }
+        }
+        return
+    }
+    spread = 0.0
+    if w == Weapon.Carbine { spread = 0.008 * (1.0 - g.aim) }
+    t, c = trace_shot(g, g.yaw + jitter(g, spread), g.pitch + jitter(g, spread), -1)
+    if t >= 0 {
+        dmg = 1
+        if c { dmg = 2 }
+        damage_machine(g, t, dmg, c)
+    }
+}
+
+start_reload(g: *Game) {
+    g.burst_left = 0
+    g.reload_time = reload_duration(g.weapon, g)
+    emit(g, Ev.Reload)
+}
+
+cache_found(g: *Game, p: Pt) -> bool {
+    for k in g.caches_found {
+        if k.sector == g.sector_index && k.x == p.x && k.z == p.z { return true }
+    }
+    return false
+}
+
+mission_cache_count_found(g: *Game) -> int { return g.caches_found.len }
+
+// Hidden salvage caches: a full resupply, and toward the mission's upgrade.
+collect_caches(g: *Game) {
+    for p in current_sector(g).caches {
+        if !cache_found(g, p) && can_reach(g, p.x, p.z) && near(g, p.x, p.z, 1.2) {
+            g.caches_found.push(CacheMark { sector: g.sector_index, x: p.x, z: p.z })
+            g.health = math.min_int(100, g.health + 30)
+            g.carbine_reserve = math.min_int(90, g.carbine_reserve + 18)
+            g.scatter_reserve = if g.has_scatter { math.min_int(25, g.scatter_reserve + 5) } else { 0 }
+            g.harpoon_reserve = if g.has_harpoon { math.min_int(16, g.harpoon_reserve + 3) } else { 0 }
+            g.notice = "SALVAGE CACHE  ${g.caches_found.len}/${world.mission_cache_count(current_mission(g))}"
+            g.notice_time = 3.0
+            emit_at(g, Ev.Pickup, p.x, p.z)
+            effect(g, Fx.Pickup, p.x, p.z, 0.0, 0.0, 0.0, 0.0, Loot.Ammo as int, false)
+        }
+    }
+}
+
+collect_pickups(g: *Game) {
+    kept = make([]Pickup, 0)
+    for p in g.pickups {
+        taken = sq(g.x - p.x) + sq(g.z - p.z) < 1.0 && (p.kind == Loot.Ammo || g.health < 100)
+        if !taken {
+            kept.push(p)
+            continue
+        }
+        if p.kind == Loot.Ammo {
+            carbine = math.max_int(0, math.min_int(12, 90 - g.carbine_reserve))
+            scatter = 0
+            if g.has_scatter { scatter = math.max_int(0, math.min_int(4, 25 - g.scatter_reserve)) }
+            g.carbine_reserve = g.carbine_reserve + carbine
+            if g.has_harpoon { g.harpoon_reserve = math.min_int(16, 2 + g.harpoon_reserve) }
+            g.scatter_reserve = g.scatter_reserve + scatter
+            if scatter > 0 {
+                g.pickup_text = "+${carbine} CARBINE  +${scatter} SHELLS"
+            } else {
+                g.pickup_text = "+${carbine} CARBINE"
+            }
+        } else {
+            g.health = math.min_int(100, g.health + 30)
+            g.pickup_text = "+30 HULL"
+        }
+        g.pickup_time = 1.6
+        emit_at(g, Ev.Pickup, p.x, p.z)
+        effect(g, Fx.Pickup, p.x, p.z, 0.0, 0.0, 0.0, 0.0, p.kind as int, false)
+    }
+    g.pickups = kept
+}
+
+update_weapon(g: *Game, dt: float, fire: bool, wanted: int, reload: bool) {
+    g.flash_time = math.max_float(0.0, g.flash_time - dt)
+    g.hit_time = math.max_float(0.0, g.hit_time - dt)
+    g.kill_time = math.max_float(0.0, g.kill_time - dt)
+    g.crit_time = math.max_float(0.0, g.crit_time - dt)
+    g.shot_time = math.max_float(0.0, g.shot_time - dt)
+    want = wanted
+    if want == Weapon.Scatter as int && !g.has_scatter { want = -1 }
+    if want == Weapon.Harpoon as int && !g.has_harpoon { want = -1 }
+    if want >= 0 && want != g.weapon as int {
+        g.weapon = want as Weapon
+        g.burst_left = 0
+        g.reload_time = 0.0
+        g.shot_time = 0.16
+        emit(g, Ev.Switch)
+    }
+    if g.reload_time > 0.0 {
+        g.reload_time = math.max_float(0.0, g.reload_time - dt)
+        if g.reload_time == 0.0 {
+            rounds = math.min_int(magazine_size(g.weapon, g) - loaded_rounds(g), reserve_rounds(g, g.weapon))
+            draw_reserve(g, g.weapon, rounds)
+            set_loaded(g, loaded_rounds(g) + rounds)
+        }
+    }
+    if reload && g.reload_time == 0.0 && loaded_rounds(g) < magazine_size(g.weapon, g) && reserve_rounds(g, g.weapon) > 0 {
+        start_reload(g)
+        return
+    }
+    if g.reload_time == 0.0 && g.shot_time == 0.0 && (fire || g.burst_left > 0) {
+        if loaded_rounds(g) == 0 {
+            g.shot_time = 0.3
+            g.burst_left = 0
+            emit(g, Ev.DryFire)
+            if reserve_rounds(g, g.weapon) > 0 {
+                start_reload(g)
+            } else {
+                // Out of reserve: fall back to the sidearm.
+                g.weapon = Weapon.Sidearm
+                g.shot_time = 0.25
+                emit(g, Ev.Switch)
+                if g.sidearm_rounds == 0 { start_reload(g) }
+            }
+            return
+        }
+        carbine = g.weapon == Weapon.Carbine
+        if carbine {
+            if g.burst_left == 0 { g.burst_left = math.min_int(3, loaded_rounds(g)) }
+            g.burst_left = g.burst_left - 1
+        }
+        set_loaded(g, loaded_rounds(g) - 1)
+        if g.burst_left > 0 {
+            g.shot_time = 0.07
+        } else if carbine {
+            g.shot_time = 0.30
+        } else if g.weapon == Weapon.Scatter {
+            g.shot_time = 0.78
+        } else if g.weapon == Weapon.Harpoon {
+            g.shot_time = 0.5
+        } else {
+            g.shot_time = 0.22
+        }
+        g.flash_time = 0.065
+        fire_shot(g)
+    }
+}
+
+damage_player(g: *Game, amount: int, source_x: float, source_z: float) {
+    plating = 1.0
+    if upgraded(g, world.UPGRADE_PLATING) { plating = 0.85 }
+    taken = math.max_int(1, math.round((amount as float) * difficulty_damage(g.difficulty) * plating) as int)
+    g.health = g.health - taken
+    g.damage_time = 1.0
+    g.calm_time = 0.0
+    g.damage_x = source_x
+    g.damage_z = source_z
+    g.shake = math.max_float(g.shake, 0.02 * (taken as float))
+    emit(g, Ev.Damage)
+    if g.health <= 0 {
+        g.status = Status.Lost
+        g.intensity = 0
+        emit(g, Ev.Defeat)
+    }
+}
+
+emit_warning(g: *Game, m: *Machine, kind: Ev) {
+    g.warning_x = m.x
+    g.warning_z = m.z
+    kept = make([]GameEvent, 0)
+    for e in g.events {
+        if e.kind != Ev.Warning { kept.push(e) }
+    }
+    g.events = kept
+    emit_at(g, kind, m.x, m.z)
+}
+
+face_toward(m: *Machine, dx: float, dz: float) { m.yaw = math.atan2(dx, -dz) }
+
+// Is there an unobstructed line from X Y Z to the runner's eye?
+clear_line(g: *Game, x: float, y: float, z: float, distance: float, dx: float, dz: float) -> bool {
+    ey = eye_height(g)
+    for w in obstacles(g) {
+        if world.ray_box(x, y, z, dx / distance, (ey - y) / distance, dz / distance, w, distance) >= 0.0 { return false }
+    }
+    return true
+}
+
+walk_machine(g: *Game, m: *Machine, dx: float, dz: float, speed: float, radius: float, step_sound: Ev, step: float) -> float {
+    drag = wade_factor(g.flood)
+    x, z = move_actor(g, m.x, m.z, drag * dx, drag * dz, radius, 0.0)
+    moved = math.abs_float(x - m.x) + math.abs_float(z - m.z)
+    m.stride = m.stride + moved
+    m.x = x
+    m.z = z
+    if speed > 0.0 && moved > 0.001 {
+        m.step_time = m.step_time - moved / speed
+        if m.step_time <= 0.0 {
+            m.step_time = step
+            emit_at(g, step_sound, x, z)
+        }
+    }
+    return moved
+}
+
+// A sideways drift so machines spread out and flank rather than queue.
+weave(g: *Game, m: *Machine, amount: float) -> float {
+    return amount * math.sin(1.3 * g.time + m.phase)
+}
+
+// The next waypoint from X Z toward TX TZ, by breadth-first search over a
+// 0.5 m grid of the sector floor, so a mover finds its way round walls. With
+// CLIMB the mover may step up stairs and platforms (and drop off them);
+// without it any low block is an obstacle.
+path_toward(g: *Game, x: float, z: float, tx: float, tz: float, radius: float, climb: bool) -> (float, float) {
+    fl = current_sector(g).floor
+    x0 = fl.x - fl.width / 2.0
+    z0 = fl.z - fl.depth / 2.0
+    cols = math.floor(fl.width / 0.5) as int
+    rows = math.floor(fl.depth / 0.5) as int
+    n = cols * rows
+    walls = obstacles(g)
+    heights = make([]float, n)
+    known = make([]bool, n)
+    previous = make([]int, n)
+    for i in 0..n { previous[i] = -2 }
+    start = cell_of(x, z, x0, z0, cols, rows)
+    goal = cell_of(tx, tz, x0, z0, cols, rows)
+    previous[start] = -1
+    queue = make([]int, 0)
+    queue.push(start)
+    head = 0
+    while head < queue.len {
+        c = queue[head]
+        head = head + 1
+        if c == goal { break }
+        cc = c % cols
+        cr = c / cols
+        for k in 0..4 {
+            nc = cc
+            nr = cr
+            if k == 0 { nc = cc + 1 }
+            if k == 1 { nc = cc - 1 }
+            if k == 2 { nr = cr + 1 }
+            if k == 3 { nr = cr - 1 }
+            if nc < 0 || nc >= cols || nr < 0 || nr >= rows { continue }
+            nb = nr * cols + nc
+            if previous[nb] != -2 { continue }
+            if nb == goal || passable(g, walls, heights, known, c, nb, cols, x0, z0, radius, climb) {
+                previous[nb] = c
+                queue.push(nb)
+            }
+        }
+    }
+    if previous[goal] == -2 { return tx, tz }
+    path = make([]int, 0)
+    c = goal
+    while c != -1 {
+        path.push(c)
+        c = previous[c]
+    }
+    pick = path[math.max_int(0, path.len - 3)]
+    return x0 + 0.5 * ((pick % cols) as float) + 0.25, z0 + 0.5 * ((pick / cols) as float) + 0.25
+}
+
+cell_of(x: float, z: float, x0: float, z0: float, cols: int, rows: int) -> int {
+    c = math.max_int(0, math.min_int(cols - 1, math.floor((x - x0) / 0.5) as int))
+    r = math.max_int(0, math.min_int(rows - 1, math.floor((z - z0) / 0.5) as int))
+    return r * cols + c
+}
+
+cell_height(g: *Game, walls: WorldBox[], heights: float[], known: bool[], c: int, cols: int, x0: float, z0: float) -> float {
+    if known[c] { return heights[c] }
+    cx = x0 + 0.5 * ((c % cols) as float) + 0.25
+    cz = z0 + 0.5 * ((c / cols) as float) + 0.25
+    h = 0.0
+    if in_lock(g, cx, cz) { h = math.max_float(0.0, g.lock_level - world.FLOAT_DEPTH) }
+    for w in walls {
+        top = world.wbox_top(w)
+        if top < 2.0 && top > h && world.overlaps(cx, cz, 0.05, w) { h = top }
+    }
+    heights[c] = h
+    known[c] = true
+    return h
+}
+
+passable(g: *Game, walls: WorldBox[], heights: float[], known: bool[], from: int, to: int, cols: int,
+         x0: float, z0: float, radius: float, climb: bool) -> bool {
+    hf = cell_height(g, walls, heights, known, from, cols, x0, z0)
+    ht = cell_height(g, walls, heights, known, to, cols, x0, z0)
+    h = math.min_float(hf, ht)
+    cx = x0 + 0.5 * ((to % cols) as float) + 0.25
+    cz = z0 + 0.5 * ((to / cols) as float) + 0.25
+    for w in walls {
+        if climb {
+            // Clear of anything too tall to step onto from height H.
+            if world.wbox_top(w) > h + world.STEP_HEIGHT && world.overlaps(cx, cz, radius, w) { return false }
+        } else if world.overlaps(cx, cz, radius, w) {
+            return false
+        }
+    }
+    return !climb || ht - hf <= world.STEP_HEIGHT
+}
+
+// The unit direction for a machine closing on the runner: straight when the
+// way is clear, else toward a waypoint round the walls, re-planned twice a second.
+chase_vector(g: *Game, m: *Machine, dx: float, dz: float, distance: float) -> (float, float) {
+    if clear_line(g, m.x, 0.5, m.z, distance, dx, dz) { return dx / distance, dz / distance }
+    if !m.has_waypoint || m.repath <= 0.0 || sq(m.waypoint_x - m.x) + sq(m.waypoint_z - m.z) < 0.04 {
+        wx, wz = path_toward(g, m.x, m.z, g.x, g.z, 0.4, false)
+        m.waypoint_x = wx
+        m.waypoint_z = wz
+        m.has_waypoint = true
+        m.repath = 0.5
+    }
+    wx = m.waypoint_x - m.x
+    wz = m.waypoint_z - m.z
+    w = math.max_float(0.01, math.sqrt(wx * wx + wz * wz))
+    return wx / w, wz / w
+}
+
+update_crawler(g: *Game, m: *Machine, dt: float, dx: float, dz: float, distance: float) {
+    if distance < 4.4 { g.intensity = 2 }
+    if distance < 8.0 && m.warning_time <= 0.0 && !has_event(g, Ev.SentinelWarning) {
+        emit_warning(g, m, Ev.Warning)
+        m.warning_time = 6.0
+    }
+    if distance < 9.0 { m.alert = true }
+    if !m.alert { return }
+    m.mode_time = m.mode_time - dt
+    match m.mode {
+        Windup -> {
+            // Crouch and track; the leap locks on a moment before it fires.
+            face_toward(m, dx, dz)
+            if m.mode_time > 0.25 {
+                m.charge_x = g.x
+                m.charge_z = g.z
+            }
+            if m.mode_time <= 0.0 {
+                tx = m.charge_x - m.x
+                tz = m.charge_z - m.z
+                reach = math.max_float(0.01, math.sqrt(tx * tx + tz * tz))
+                // Overshoot the locked point so a runner who stands still is caught.
+                m.mode = Mode.Pounce
+                m.mode_time = 0.42
+                m.charge_x = tx / reach
+                m.charge_z = tz / reach
+                emit_at(g, Ev.Pounce, m.x, m.z)
+                effect_at(g, Fx.Pounce, m.x, m.z)
+            }
+        }
+        Pounce -> {
+            _w = walk_machine(g, m, m.charge_x * 8.5 * dt, m.charge_z * 8.5 * dt, 0.0, 0.4, Ev.CrawlerStep, 0.22)
+            ddx = g.x - m.x
+            ddz = g.z - m.z
+            if ddx * ddx + ddz * ddz < 0.75 * 0.75 && g.feet < 0.5 {
+                m.mode = Mode.Recover
+                m.mode_time = 0.8
+                m.attack_time = 2.0
+                effect_at(g, Fx.Lunge, m.x, m.z)
+                damage_player(g, 24, m.x, m.z)
+            } else if m.mode_time <= 0.0 {
+                // Missed: it skids and is exposed for a moment.
+                m.mode = Mode.Recover
+                m.mode_time = 1.0
+                m.attack_time = 2.2
+                effect_at(g, Fx.Skid, m.x, m.z)
+            }
+        }
+        Recover -> {
+            if m.mode_time <= 0.0 { m.mode = Mode.Idle }
+        }
+        _ -> {
+            face_toward(m, dx, dz)
+            if distance > 1.7 && distance < 3.8 && m.attack_time <= 0.0 &&
+               clear_line(g, m.x, 0.9, m.z, distance, dx, dz) {
+                m.mode = Mode.Windup
+                m.mode_time = 0.6
+                emit_warning(g, m, Ev.Warning)
+                effect_at(g, Fx.Windup, m.x, m.z)
+            } else if distance > 0.95 {
+                if m.attack_time <= 0.6 {
+                    ux, uz = chase_vector(g, m, dx, dz, distance)
+                    side = 0.0
+                    if distance > 2.0 { side = weave(g, m, 0.7) }
+                    vx = ux - side * uz
+                    vz = uz + side * ux
+                    norm = math.sqrt(vx * vx + vz * vz)
+                    _w = walk_machine(g, m, vx / norm * dt * 1.9, vz / norm * dt * 1.9, 1.9, 0.4, Ev.CrawlerStep, 0.33)
+                }
+            } else if m.attack_time <= 0.0 {
+                m.attack_time = 0.85
+                effect_at(g, Fx.Lunge, m.x, m.z)
+                // A crawler cannot bite a runner up on a walkway.
+                if g.feet < 0.7 { damage_player(g, 20, m.x, m.z) }
+            }
+        }
+    }
+}
+
+// Turn a slow machine toward DX DZ by at most RATE radians a second.
+turn_toward(m: *Machine, dx: float, dz: float, rate: float, dt: float) {
+    delta = wrap(math.atan2(dx, -dz) - m.yaw)
+    s = rate * dt
+    m.yaw = m.yaw + math.max_float(-s, math.min_float(s, delta))
+}
+
+update_warden(g: *Game, m: *Machine, dt: float, dx: float, dz: float, distance: float) {
+    if distance < 4.4 { g.intensity = 2 }
+    if distance < 12.0 { m.alert = true }
+    if !m.alert { return }
+    m.mode_time = m.mode_time - dt
+    match m.mode {
+        Windup -> {
+            turn_toward(m, dx, dz, 0.6, dt)
+            if m.mode_time <= 0.0 {
+                // The slam: everything close in front of it is struck.
+                m.mode = Mode.Vent
+                m.mode_time = 1.4
+                m.attack_time = 2.6
+                g.shake = math.max_float(g.shake, 0.3)
+                emit_at(g, Ev.Slam, m.x, m.z)
+                effect_at(g, Fx.Slam, m.x, m.z)
+                if distance < 2.6 && g.feet < 0.7 { damage_player(g, 28, m.x, m.z) }
+            }
+        }
+        Vent -> {
+            // Venting heat with the shield lowered: the core is open from any side.
+            if m.mode_time <= 0.0 { m.mode = Mode.Idle }
+        }
+        Recover -> {
+            if m.mode_time <= 0.0 { m.mode = Mode.Idle }
+        }
+        _ -> {
+            // Plods in behind its shield, turning slowly: flank it.
+            turn_toward(m, dx, dz, 0.8, dt)
+            if distance < 2.3 && m.attack_time <= 0.0 {
+                m.mode = Mode.Windup
+                m.mode_time = 0.75
+                emit_warning(g, m, Ev.Warning)
+                effect_at(g, Fx.Windup, m.x, m.z)
+            } else if distance > 1.4 {
+                ux, uz = chase_vector(g, m, dx, dz, distance)
+                _w = walk_machine(g, m, ux * dt * 1.15, uz * dt * 1.15, 1.15, 0.55, Ev.CrawlerStep, 0.5)
+            }
+        }
+    }
+}
+
+// Swim along DX DZ (a unit vector) but never out of deep water.
+eel_move(g: *Game, m: *Machine, dx: float, dz: float, speed: float, dt: float) {
+    if eel_water(g, m.x + dx * speed * dt, m.z + dz * speed * dt) {
+        _w = walk_machine(g, m, dx * speed * dt, dz * speed * dt, 0.0, 0.3, Ev.SkitterStep, 1.0)
+    }
+    // Lay down the trail the body follows.
+    if m.trail_n == 0 || sq(m.x - m.trail[0]) + sq(m.z - m.trail[1]) > 0.14 * 0.14 {
+        k = math.min_int(m.trail_n, 17)
+        while k > 0 {
+            m.trail[k * 2] = m.trail[k * 2 - 2]
+            m.trail[k * 2 + 1] = m.trail[k * 2 - 1]
+            k = k - 1
+        }
+        m.trail[0] = m.x
+        m.trail[1] = m.z
+        m.trail_n = math.min_int(18, m.trail_n + 1)
+    }
+}
+
+// Inspection drones hover over the deck, circling at range; they flare a red
+// sight for half a second, then fire a quick bolt, and keep moving.
+update_drone(g: *Game, m: *Machine, dt: float, dx: float, dz: float, distance: float) {
+    if distance < 14.0 { m.alert = true }
+    if !m.alert { return }
+    if distance < 6.0 { g.intensity = math.max_int(g.intensity, 2) }
+    m.mode_time = m.mode_time - dt
+    ux = dx / distance
+    uz = dz / distance
+    // Under a crawlway ceiling it drops to fly beneath it.
+    ceil = world.ceiling_height(current_sector(g), m.x, m.z)
+    if ceil == 0.0 { ceil = 9.0 }
+    bob = math.min_float(2.4 + 0.25 * math.sin(2.1 * g.time + m.phase), ceil - 0.5)
+    eye = eye_height(g)
+    visible = clear_line(g, m.x, m.lift, m.z, distance, dx, dz)
+    m.lift = approach_value(m.lift, bob, dt * 1.5)
+    face_toward(m, dx, dz)
+    if m.mode == Mode.Windup {
+        if m.mode_time <= 0.0 {
+            m.mode = Mode.Idle
+            m.attack_time = 2.5
+            emit_at(g, Ev.DroneFire, m.x, m.z)
+            effect(g, Fx.Bolt, m.x, m.lift, m.z, g.x, eye - 0.2, g.z, 0, false)
+            if visible { damage_player(g, 6, m.x, m.z) }
+        }
+        return
+    }
+    // Circle the runner at 5-7 m, drifting in and out, flying over low walls.
+    range = 6.0 + math.sin(0.7 * g.time + m.phase)
+    radial = -0.8
+    if distance > range { radial = 1.0 }
+    side = -1.0
+    if math.sin(0.4 * g.time + m.phase) > 0.0 { side = 1.0 }
+    vx = radial * ux + side * -uz
+    vz = radial * uz + side * ux
+    norm = math.max_float(0.01, math.sqrt(vx * vx + vz * vz))
+    x, z = move_actor(g, m.x, m.z, 3.0 * dt * vx / norm, 3.0 * dt * vz / norm, 0.35, 2.0)
+    m.x = x
+    m.z = z
+    if visible && distance < 10.0 && m.attack_time <= 0.0 {
+        m.mode = Mode.Windup
+        m.mode_time = 0.65
+        m.charge_x = g.x
+        m.charge_z = g.z
+        emit_warning(g, m, Ev.SentinelWarning)
+    }
+}
+
+// How many of the rig's cores are gone: 0, 1 or 2.
+rig_phase(m: *Machine) -> int {
+    n = 0
+    for i in 0..3 {
+        if m.cores[i] == 0 { n = n + 1 }
+    }
+    return n
+}
+
+rig_beam_angles(m: *Machine) -> float[] {
+    out = make([]float, 0)
+    out.push(m.angle)
+    if rig_phase(m) >= 2 { out.push(m.angle + world.PI) }
+    return out
+}
+
+// The maintenance rig turns slowly to keep its front cores on the runner,
+// sweeps a knee-high cutting beam round its chamber (two once two cores are
+// gone), and from its second phase launches skitters from its bays. A new
+// skitter goes in SPAWNED, joined to the machines once the frame's loop is done.
+update_rig(g: *Game, m: *Machine, dt: float, dx: float, dz: float, distance: float) {
+    g.intensity = 2
+    turn_toward(m, dx, dz, 0.35, dt)
+    phase = rig_phase(m)
+    speed = 0.75 + 0.2 * (phase as float)
+    old = m.angle
+    neu = old + speed * dt
+    m.angle = neu
+    // The beam cuts at 0.9 m: jump it, or stand up on a walkway.
+    bearing = math.atan2(dx, -dz)
+    beams = 1
+    if phase >= 2 { beams = 2 }
+    for b in 0..beams {
+        offset = (b as float) * world.PI
+        from = wrap(old + offset - bearing)
+        to = wrap(neu + offset - bearing)
+        if from <= 0.0 && 0.0 <= to && to - from < 1.0 && distance < 15.0 && g.feet < 0.5 && !beam_shielded(g, m, dx, dz, distance) {
+            damage_player(g, 18, m.x, m.z)
+            effect_at(g, Fx.BeamCut, g.x, g.z)
+            emit_at(g, Ev.BeamCut, g.x, g.z)
+        }
+    }
+    // Launch skitters once a core is gone.
+    if phase > 0 && m.attack_time <= 0.0 {
+        m.attack_time = if phase >= 2 { 7.0 } else { 10.0 }
+        a = m.yaw + rand(g) * 6.28
+        x = m.x + 2.3 * math.sin(a)
+        z = m.z - 2.3 * math.cos(a)
+        s = world.machine_new(MachineKind.Skitter, x, z, 1)
+        s.alert = true
+        s.emerged = true
+        s.phase = rand(g) * 6.0
+        g.spawned.push(s)
+        emit_at(g, Ev.Emerge, x, z)
+        effect_at(g, Fx.Emerge, x, z)
+    }
+}
+
+// Anything solid between, other than the rig's own body, shields the runner.
+beam_shielded(g: *Game, m: *Machine, dx: float, dz: float, distance: float) -> bool {
+    for w in obstacles(g) {
+        if !world.overlaps(m.x, m.z, 0.0, w) &&
+           world.ray_box(m.x, 0.9, m.z, dx / distance, 0.0, dz / distance, w, distance) >= 0.0 {
+            return true
+        }
+    }
+    return false
+}
+
+update_eel(g: *Game, m: *Machine, dt: float, dx: float, dz: float, distance: float) {
+    surface = local_water(g, m.x, m.z)
+    swimmer = water_depth(g) > 0.25
+    ux = dx / distance
+    uz = dz / distance
+    wiggle = 0.6 * math.sin(4.0 * g.time + m.phase)
+    if swimmer && distance < 10.0 { m.alert = true }
+    m.mode_time = m.mode_time - dt
+    if distance < 4.0 { g.intensity = math.max_int(g.intensity, 2) }
+    match m.mode {
+        Strike -> {
+            // Rearing up out of the water to bite.
+            m.lift = approach_value(m.lift, surface + 0.5, dt * 4.0)
+            if m.mode_time <= 0.0 {
+                if distance < 1.8 && swimmer {
+                    effect_at(g, Fx.Lunge, m.x, m.z)
+                    damage_player(g, 14, m.x, m.z)
+                }
+                m.mode = Mode.Dive
+                m.mode_time = 1.3
+                m.attack_time = 2.6
+            }
+        }
+        Dive -> {
+            // Back under and away before circling in again.
+            m.lift = approach_value(m.lift, surface - 0.35, dt * 2.5)
+            face_toward(m, -ux, -uz)
+            eel_move(g, m, -ux, -uz, 2.2, dt)
+            if m.mode_time <= 0.0 { m.mode = Mode.Idle }
+        }
+        _ -> {
+            // Cruise just under the surface; hunt anyone wading or swimming.
+            m.lift = approach_value(m.lift, surface - 0.12, dt * 1.5)
+            if swimmer && m.alert && distance < 1.5 && m.attack_time <= 0.0 {
+                m.mode = Mode.Strike
+                m.mode_time = 0.4
+                face_toward(m, dx, dz)
+                emit_at(g, Ev.EelStrike, m.x, m.z)
+                effect_at(g, Fx.Emerge, m.x, m.z)
+            } else if swimmer && m.alert {
+                cx, cz = chase_vector(g, m, dx, dz, distance)
+                vx = cx - wiggle * cz
+                vz = cz + wiggle * cx
+                norm = math.max_float(0.01, math.sqrt(vx * vx + vz * vz))
+                face_toward(m, vx, vz)
+                eel_move(g, m, vx / norm, vz / norm, 2.7, dt)
+            } else {
+                // Idle: a slow circling patrol.
+                a = 0.7 * g.time + m.phase
+                face_toward(m, math.cos(a), math.sin(a))
+                eel_move(g, m, math.cos(a), math.sin(a), 1.0, dt)
+            }
+        }
+    }
+}
+
+update_skitter(g: *Game, m: *Machine, dt: float, dx: float, dz: float, distance: float) {
+    if distance < 4.4 { g.intensity = 2 }
+    if distance < 10.0 { m.alert = true }
+    if !m.alert { return }
+    m.mode_time = m.mode_time - dt
+    face_toward(m, dx, dz)
+    ux, uz = chase_vector(g, m, dx, dz, distance)
+    if m.mode == Mode.Recover {
+        // Hit and run: it scuttles back out after a bite.
+        _w = walk_machine(g, m, ux * dt * -2.6, uz * dt * -2.6, 2.6, 0.25, Ev.SkitterStep, 0.4)
+        if m.mode_time <= 0.0 { m.mode = Mode.Idle }
+    } else if distance > 0.7 {
+        if m.attack_time <= 0.4 {
+            side = 0.0
+            if distance > 1.6 { side = 1.6 * math.sin(5.0 * g.time + m.phase) }
+            vx = ux - side * uz
+            vz = uz + side * ux
+            norm = math.sqrt(vx * vx + vz * vz)
+            _w = walk_machine(g, m, vx / norm * dt * 3.4, vz / norm * dt * 3.4, 3.4, 0.25, Ev.SkitterStep, 0.4)
+        }
+    } else if m.attack_time <= 0.0 {
+        m.attack_time = 1.1
+        m.mode = Mode.Recover
+        m.mode_time = 0.45
+        effect_at(g, Fx.Lunge, m.x, m.z)
+        if g.feet < 0.7 { damage_player(g, 9, m.x, m.z) }
+    }
+}
+
+sentinel_can_see(g: *Game, m: *Machine, dx: float, dz: float, distance: float) -> bool {
+    return distance > 0.01 && distance < 12.5 && (g.sector_index > 0 || g.z < -5.0) &&
+        clear_line(g, m.x, 1.45, m.z, distance, dx, dz)
+}
+
+// How far, in radians either way, M is turned from facing DX DZ.
+facing_error(m: *Machine, dx: float, dz: float) -> float {
+    return math.abs_float(wrap(math.atan2(dx, -dz) - m.yaw))
+}
+
+update_sentinel(g: *Game, m: *Machine, dt: float, dx: float, dz: float, distance: float) {
+    visible = sentinel_can_see(g, m, dx, dz, distance)
+    if visible {
+        m.watch = math.atan2(dx, -dz)
+        m.has_watch = true
+        // The laser stops tracking just before the shot: a sidestep then dodges it.
+        if !m.charging || m.attack_time > 0.22 {
+            m.charge_x = g.x
+            m.charge_z = g.z
+        }
+    }
+    // The head comes round to its aim while charging, to the runner while it
+    // sees them, and otherwise sweeps slowly about where it last saw them.
+    if m.charging {
+        turn_toward(m, m.charge_x - m.x, m.charge_z - m.z, SENTINEL_TURN_RATE, dt)
+    } else if visible {
+        turn_toward(m, dx, dz, SENTINEL_TURN_RATE, dt)
+    } else {
+        if !m.has_watch {
+            m.watch = m.yaw
+            m.has_watch = true
+        }
+        sweep = m.watch + 0.6 * math.sin(0.5 * g.time + m.phase)
+        turn_toward(m, math.sin(sweep), -math.cos(sweep), 1.2, dt)
+    }
+    if visible || m.charging { g.intensity = 2 }
+    if m.attack_time > 0.0 { return }
+    if m.charging {
+        m.charging = false
+        m.attack_time = 1.15
+        emit_at(g, Ev.SentinelFire, m.x, m.z)
+        effect(g, Fx.Beam, m.x, m.z, m.charge_x, m.charge_z, 0.0, 0.0, 0, visible)
+        if visible && sq(g.x - m.charge_x) + sq(g.z - m.charge_z) < 0.6 * 0.6 {
+            damage_player(g, 14, m.x, m.z)
+        }
+    } else if visible && facing_error(m, dx, dz) < 0.3 {
+        m.charging = true
+        m.attack_time = 0.72
+        emit_warning(g, m, Ev.SentinelWarning)
+    }
+}
+
+update_machines(g: *Game, dt: float) {
+    g.intensity = 0
+    for i in 0..g.machines.len {
+        m = &g.machines[i]
+        m.hit_time = math.max_float(0.0, m.hit_time - dt)
+        if m.health <= 0 { m.dead_time = m.dead_time + dt }
+    }
+    if g.gate_open && holding_machines(g) <= 2 {
+        // The last stragglers come looking for the runner.
+        for i in 0..g.machines.len {
+            if machine_active(g, &g.machines[i]) { g.machines[i].alert = true }
+        }
+    }
+    g.spawned = make([]Machine, 0)
+    n = g.machines.len
+    for i in 0..n {
+        m = &g.machines[i]
+        // Machines wake when the gate opens; eels are always in their water.
+        if g.status != Status.Playing || !machine_active(g, m) ||
+           !(g.gate_open || m.kind == MachineKind.Eel) {
+            continue
+        }
+        if !m.emerged {
+            m.emerged = true
+            if m.delay > 0.0 {
+                m.attack_time = 0.6
+                emit_at(g, Ev.Emerge, m.x, m.z)
+                effect_at(g, Fx.Emerge, m.x, m.z)
+            }
+        }
+        m.attack_time = m.attack_time - dt
+        m.warning_time = m.warning_time - dt
+        m.repath = m.repath - dt
+        dx = g.x - m.x
+        dz = g.z - m.z
+        distance = math.max_float(0.01, math.sqrt(dx * dx + dz * dz))
+        if distance < 8.0 { g.intensity = math.max_int(1, g.intensity) }
+        match m.kind {
+            Crawler -> update_crawler(g, m, dt, dx, dz, distance)
+            Skitter -> update_skitter(g, m, dt, dx, dz, distance)
+            Warden -> update_warden(g, m, dt, dx, dz, distance)
+            Eel -> update_eel(g, m, dt, dx, dz, distance)
+            Drone -> update_drone(g, m, dt, dx, dz, distance)
+            Rig -> update_rig(g, m, dt, dx, dz, distance)
+            Sentinel -> update_sentinel(g, m, dt, dx, dz, distance)
+        }
+    }
+    for s in g.spawned { g.machines.push(s) }
+}
+
+// ------------------------------------------------------------ the sector's controls
+
+// Is the hatch still held shut, by the finale or by machines?
+hatch_locked(g: *Game) -> bool { return finale_locked(g) || threats_remain(g) }
+
+finale_locked(g: *Game) -> bool {
+    return current_sector(g).reserves.len > 0 && g.finale != Finale.Ready
+}
+
+update_finale(g: *Game, dt: float) {
+    match g.finale {
+        Defend -> {
+            if !threats_remain(g) {
+                g.finale = Finale.Purge
+                g.purge_time = 6.0
+                g.pumping = 0.0
+                emit(g, Ev.Surge)
+                emit(g, Ev.Flood)
+            }
+        }
+        Purge -> {
+            g.purge_time = g.purge_time - dt
+            if g.purge_time < 2.0 { g.intensity = 1 }
+            if g.purge_time <= 0.0 {
+                g.finale = Finale.Reserve
+                for r in current_sector(g).reserves {
+                    m = r
+                    m.alert = true
+                    g.machines.push(m)
+                }
+                effect_at(g, Fx.Reserve, 0.0, 0.0)
+                emit(g, Ev.Surge)
+            }
+        }
+        Reserve -> {
+            if !threats_remain(g) {
+                g.finale = Finale.Ready
+                start_pumps(g, 9.0)
+                emit(g, Ev.Gate)
+            }
+        }
+        _ -> {}
+    }
+}
+
+near(g: *Game, x: float, z: float, radius: float) -> bool {
+    return sq(g.x - x) + sq(g.z - z) < radius * radius
+}
+
+// Is a control at X Z within arm's reach, across and in height?
+can_reach(g: *Game, x: float, z: float) -> bool {
+    return near(g, x, z, 1.6) && math.abs_float(g.feet - ground_height(g, x, z, 100.0)) < 0.6
+}
+
+// The crew log to show while the runner stands at the sector's terminal, or empty.
+terminal_log(g: *Game) -> string[] {
+    s = current_sector(g)
+    if s.has_terminal && s.log.len > 0 && g.status == Status.Playing && can_reach(g, s.terminal.x, s.terminal.z) {
+        return s.log
+    }
+    return make([]string, 0)
+}
+
+available_panel(g: *Game) -> Panel {
+    if g.status != Status.Playing || g.in_transit { return Panel.NoPanel }
+    s = current_sector(g)
+    has_breaker = g.breakers_reset < s.breakers.len
+    if has_breaker {
+        b = s.breakers[g.breakers_reset]
+        if can_reach(g, b.x, b.z) { return Panel.Breaker }
+    }
+    if s.has_valve && can_reach(g, s.valve.x, s.valve.z) {
+        if g.lock_filling { return Panel.ValveDrain }
+        return Panel.ValveFill
+    }
+    if g.gate_open && can_reach(g, s.panel.x, s.panel.z) {
+        // Once open, the main control can re-run the pumps after they recharge.
+        if !current_mission(g).pumps { return Panel.NoPanel }
+        if g.finale == Finale.Purge { return Panel.PumpsLocked }
+        if g.pump_cooldown > 0.0 { return Panel.PumpsCharging }
+        return Panel.Pumps
+    }
+    p = s.panel
+    if g.gate_open { p = s.exit }
+    if can_reach(g, p.x, p.z) {
+        if !g.gate_open {
+            if has_breaker { return Panel.GateLocked }
+            return Panel.Gate
+        }
+        if finale_locked(g) { return Panel.Sealed }
+        // The machines hold every hatch lock until they are destroyed.
+        if threats_remain(g) { return Panel.HatchSealed }
+        return Panel.Evacuation
+    }
+    return Panel.NoPanel
+}
+
+// ------------------------------------------------------------ water
+
+// How hard the surge gallery's burst main pours, 1 down to 0: each breaker
+// reset chokes it back, and isolating the surge shuts it off.
+burst_flow(g: *Game) -> float {
+    if g.gate_open { return 0.0 }
+    return 1.0 / (1.0 + 1.5 * (g.breakers_reset as float))
+}
+
+// Metres a second the surge raises the deck water in this sector.
+flood_rate(g: *Game) -> float {
+    rates = current_mission(g).flood_rates
+    return difficulty_flood(g.difficulty) * rates[math.min_int(g.sector_index, rates.len - 1)]
+}
+
+head_under(g: *Game) -> bool {
+    return local_water(g, g.x, g.z) > eye_height(g) - DROWN_MARGIN
+}
+
+// The depth of the water where the runner stands.
+water_depth(g: *Game) -> float {
+    return math.max_float(0.0, local_water(g, g.x, g.z) - g.feet)
+}
+
+// Deep water drags at the legs: full pace below the shins, half at chest depth.
+wade_factor(depth: float) -> float {
+    return 1.0 - 0.5 * math.min_float(1.0, math.max_float(0.0, (depth - 0.15) / 1.0))
+}
+
+start_pumps(g: *Game, seconds: float) {
+    // In the core the pumps are dead: the water only rises.
+    if !current_mission(g).pumps { return }
+    g.pumping = math.max_float(g.pumping, seconds)
+    g.pump_cooldown = math.max_float(g.pump_cooldown, PUMP_RECHARGE)
+    g.flood_warned = false
+    emit(g, Ev.Drain)
+}
+
+wave_incoming(g: *Game) -> bool {
+    return world.open_sky(current_sector(g)) && !g.has_wave && g.wave_time < WAVE_WARNING
+}
+
+// Is X Z in the lee of something solid against a wave running along
+// DIRECTION in x, or up on a walkway above its reach?
+sheltered(g: *Game, x: float, z: float, direction: float) -> bool {
+    if g.feet > 0.9 { return true }
+    for w in obstacles(g) {
+        if world.wbox_top(w) >= 1.0 && math.abs_float(z - w.z) < 0.2 + w.depth / 2.0 {
+            // The wall stands up-wave of the runner, within a couple of metres.
+            gap = direction * (x - w.x) - w.width / 2.0
+            if gap > 0.0 && gap < 2.2 { return true }
+        }
+    }
+    return false
+}
+
+// Out on the crest, waves break across the deck: a warning horn, then a
+// wall of water sweeping along x that throws down anyone caught in the open.
+update_waves(g: *Game, dt: float) {
+    fl = current_sector(g).floor
+    x0 = fl.x - fl.width / 2.0
+    x1 = fl.x + fl.width / 2.0
+    if g.has_wave {
+        dir = g.wave_dir
+        old = g.wave_front
+        neu = old + dir * WAVE_SPEED * dt
+        g.wave_front = neu
+        if !g.wave_struck && math.min_float(old, neu) <= g.x && g.x <= math.max_float(old, neu) {
+            g.wave_struck = true
+            if !sheltered(g, g.x, g.z, dir) {
+                damage_player(g, 14, g.x - dir, g.z)
+                // The wave picks the runner up and carries them several metres.
+                g.push_x = dir * 11.0
+                g.push_z = 0.0
+                g.shake = math.max_float(g.shake, 0.45)
+                emit(g, Ev.WaveHit)
+                effect_at(g, Fx.WaveHit, g.x, g.z)
+            }
+        }
+        if neu > x1 + 2.0 || neu < x0 - 2.0 {
+            g.has_wave = false
+            g.wave_time = 28.0 + rand(g) * 8.0
+        }
+        return
+    }
+    before = g.wave_time
+    g.wave_time = g.wave_time - dt
+    if before >= WAVE_WARNING && g.wave_time < WAVE_WARNING {
+        g.wave_dir = if rand(g) < 0.5 { 1.0 } else { -1.0 }
+        emit(g, Ev.WaveWarning)
+    }
+    if g.wave_time <= 0.0 {
+        g.has_wave = true
+        g.wave_front = if g.wave_dir > 0.0 { x0 - 1.0 } else { x1 + 1.0 }
+        g.wave_struck = false
+        emit(g, Ev.Wave)
+    }
+}
+
+// Fill or drain the lock chamber, and drown machines caught in it.
+update_lock(g: *Game, dt: float) {
+    if current_sector(g).locks.len == 0 { return }
+    target = 0.0
+    rate = 0.3
+    if g.lock_filling {
+        target = world.LOCK_FULL
+        rate = 0.22
+    }
+    g.lock_level = approach_value(g.lock_level, target, dt * rate)
+    if g.lock_level <= 0.7 { return }
+    for i in 0..g.machines.len {
+        m = &g.machines[i]
+        if machine_active(g, m) && in_lock(g, m.x, m.z) &&
+           m.kind != MachineKind.Eel && m.kind != MachineKind.Drone &&
+           (m.kind != MachineKind.Sentinel || g.lock_level > 1.1) {
+            // Water in the works: machines in a flooded chamber short out.
+            m.drown = m.drown + dt
+            if m.drown >= 0.7 {
+                m.drown = 0.0
+                m.hit_time = 0.1
+                effect_at(g, Fx.Short, m.x, m.z)
+                m.health = m.health - 1
+                if m.health <= 0 { destroy_machine(g, m) }
+            }
+        }
+    }
+}
+
+// Raise the surge water, run the pumps, and drown a runner whose head is under.
+update_flood(g: *Game, dt: float) {
+    finale_surge = g.finale == Finale.Purge
+    g.pump_cooldown = math.max_float(0.0, g.pump_cooldown - dt)
+    if g.pumping > 0.0 {
+        g.pumping = math.max_float(0.0, g.pumping - dt)
+        g.flood = math.max_float(0.0, g.flood - dt * 0.16)
+        g.surge_rise = 0.0
+    } else {
+        g.flood = g.flood + dt * flood_rate(g)
+        // Storm surges overtop the barrier in a rush every half minute or so.
+        g.surge_time = g.surge_time - dt
+        if g.surge_time <= 0.0 {
+            g.surge_time = 22.0 + rand(g) * 12.0
+            g.surge_rise = 0.07
+            emit(g, Ev.Surge)
+            effect_at(g, Fx.Surge, 0.0, 0.0)
+        }
+        if g.surge_rise > 0.0 {
+            rush = math.min_float(g.surge_rise, dt * 0.05)
+            g.surge_rise = g.surge_rise - rush
+            g.flood = g.flood + rush
+        }
+        if finale_surge {
+            // The purge floods the control deck to the waist.
+            g.flood = approach_value(g.flood, math.max_float(g.flood, 0.75), dt * 0.14)
+        }
+    }
+    g.flood = math.min_float(current_mission(g).flood_cap, g.flood)
+    if g.flood > 0.9 && !g.flood_warned {
+        g.flood_warned = true
+        emit(g, Ev.FloodAlarm)
+    }
+    if head_under(g) {
+        g.drowning = g.drowning + dt
+        g.calm_time = 0.0
+        if g.drowning > 1.0 {
+            // Lungs give out: integrity drains until the runner surfaces or is lost.
+            g.health = g.health - math.max_int(1, math.round(dt * 22.0) as int)
+            g.damage_time = math.max_float(g.damage_time, 0.5)
+            if g.health <= 0 {
+                g.status = Status.Lost
+                g.intensity = 0
+                g.drowned = true
+                emit(g, Ev.Defeat)
+            }
+        }
+    } else {
+        g.drowning = 0.0
+    }
+}
+
+standing_in_water(g: *Game) -> bool {
+    if water_depth(g) > 0.04 { return true }
+    if g.water_level > 0.3 {
+        for p in current_sector(g).water {
+            if world.overlaps(g.x, g.z, 0.0, p) { return true }
+        }
+    }
+    return false
+}
+
+update_stance(g: *Game, dt: float, c: Controls) {
+    g.aim = approach_value(g.aim, if c.aim { 1.0 } else { 0.0 }, dt * 7.0)
+    g.stance = approach_value(g.stance, if c.crouch { 1.0 } else { 1.45 }, dt * 3.0)
+    g.sprinting = c.sprint && c.forward > 0.0 && !(c.crouch || c.aim) && water_depth(g) < 0.7
+    ground = ground_height(g, g.x, g.z, g.feet)
+    if c.jump && !c.crouch && g.feet <= ground && g.rise_speed == 0.0 {
+        g.rise_speed = 4.4
+        emit(g, Ev.Jump)
+    }
+    if g.feet > ground || g.rise_speed > 0.0 {
+        // Airborne: jumping, or walked off an edge.
+        g.feet = g.feet + dt * g.rise_speed
+        g.rise_speed = g.rise_speed - dt * 15.0
+        if g.feet <= ground {
+            hard = g.rise_speed < -3.0
+            g.feet = ground
+            g.rise_speed = 0.0
+            g.shake = math.max_float(g.shake, if hard { 0.14 } else { 0.08 })
+            emit(g, Ev.Land)
+        }
+    } else {
+        // Stepping up stairs keeps the runner on the surface.
+        g.feet = ground
+        g.rise_speed = 0.0
+    }
+}
+
+// Carry the runner along a shove that bleeds away, stopping at walls.
+update_push(g: *Game, dt: float) {
+    if math.abs_float(g.push_x) + math.abs_float(g.push_z) > 0.05 {
+        x, z = move_actor(g, g.x, g.z, dt * g.push_x, dt * g.push_z, 0.25, g.feet)
+        if math.abs_float(x - g.x) < 0.0001 && math.abs_float(z - g.z) < 0.0001 {
+            // Slammed into something solid.
+            g.push_x = 0.0
+            g.push_z = 0.0
+        }
+        g.x = x
+        g.z = z
+    }
+    decay = math.exp(-2.2 * dt)
+    g.push_x = decay * g.push_x
+    g.push_z = decay * g.push_z
+}
+
+// Water, gate, recovery and presentation timers.
+update_world(g: *Game, dt: float) {
+    update_push(g, dt)
+    flooded = !g.gate_open || g.finale == Finale.Purge
+    if flooded {
+        g.water_level = approach_value(g.water_level, 1.0, dt * 0.45)
+    } else {
+        g.water_level = approach_value(g.water_level, 0.0, dt * 0.28)
+    }
+    if g.gate_open { g.gate_time = math.min_float(5.0, g.gate_time + dt) }
+    g.time = g.time + dt
+    g.sector_time = g.sector_time + dt
+    g.shake = math.max_float(0.0, g.shake - dt * 1.8)
+    g.damage_time = math.max_float(0.0, g.damage_time - dt * 1.4)
+    g.notice_time = math.max_float(0.0, g.notice_time - dt)
+    g.pickup_time = math.max_float(0.0, g.pickup_time - dt)
+    if g.intensity == 0 {
+        g.calm_time = g.calm_time + dt
+    } else {
+        g.calm_time = math.min_float(g.calm_time, 2.0)
+    }
+    if g.calm_time > 5.0 && g.health > 0 && g.health < 100 {
+        g.health = math.min_int(100, g.health + math.max_int(1, math.round(dt * 8.0) as int))
+    }
+}
+
+// ------------------------------------------------------------ one frame
+
+step(g: *Game, dt: float, c: Controls) {
+    g.events = make([]GameEvent, 0)
+    g.effects = make([]Effect, 0)
+    if g.status == Status.Playing && g.in_transit {
+        update_world(g, dt)
+        update_transit(g, dt)
+        return
+    }
+    if g.status != Status.Playing { return }
+    g.checkpoint_message_time = math.max_float(0.0, g.checkpoint_message_time - dt)
+    update_stance(g, dt, c)
+    sensitivity = 0.0025 * (1.0 - 0.40 * g.aim)
+    g.yaw = g.yaw + c.mouse_x * sensitivity
+    g.yaw = g.yaw - TAU * ((g.yaw / TAU) as int as float)
+    g.pitch = math.max_float(-1.4, math.min_float(1.4, g.pitch - c.mouse_y * sensitivity))
+    pace = 3.6
+    if c.crouch {
+        pace = 1.9
+    } else if c.aim {
+        pace = 2.4
+    } else if g.sprinting {
+        pace = 5.8
+    }
+    speed = dt * pace * wade_factor(water_depth(g)) / math.max_float(1.0, math.sqrt(c.forward * c.forward + c.strafe * c.strafe))
+    sine = math.sin(g.yaw)
+    cosine = math.cos(g.yaw)
+    old_x = g.x
+    old_z = g.z
+    x, z = move_actor(g, g.x, g.z, speed * (sine * c.forward + cosine * c.strafe),
+                      speed * (-cosine * c.forward + sine * c.strafe), 0.25, g.feet)
+    g.x = x
+    g.z = z
+    moved = math.sqrt(sq(x - old_x) + sq(z - old_z))
+    if g.rise_speed == 0.0 {
+        g.bob = g.bob + moved * 2.6
+        g.stride = g.stride + moved
+        limit = 1.8
+        if g.sprinting { limit = 2.3 }
+        if g.stride > limit {
+            g.stride = 0.0
+            if standing_in_water(g) {
+                emit(g, Ev.FootstepWater)
+                effect_at(g, Fx.Splash, x, z)
+            } else {
+                emit(g, Ev.Footstep)
+            }
+        }
+    }
+    panel = Panel.NoPanel
+    if c.interact { panel = available_panel(g) }
+    s = current_sector(g)
+    if panel == Panel.Pumps {
+        start_pumps(g, 7.0)
+        effect_at(g, Fx.Breaker, g.x, g.z)
+    }
+    if panel == Panel.ValveFill || panel == Panel.ValveDrain {
+        g.lock_filling = panel == Panel.ValveFill
+        emit(g, if g.lock_filling { Ev.Flood } else { Ev.Drain })
+        effect_at(g, Fx.Valve, s.valve.x, s.valve.z)
+    }
+    if panel == Panel.Breaker {
+        cooldown = g.pump_cooldown
+        start_pumps(g, 3.0)
+        g.pump_cooldown = cooldown
+        g.breakers_reset = g.breakers_reset + 1
+        set_checkpoint(g)
+        emit(g, Ev.Breaker)
+        effect_at(g, Fx.Breaker, g.x, g.z)
+    }
+    if panel == Panel.Gate {
+        g.gate_open = true
+        g.gate_time = 0.0
+        if s.reserves.len > 0 { g.finale = Finale.Defend }
+        // The main control runs the sector's pumps.
+        start_pumps(g, 9.0)
+        set_checkpoint(g)
+        emit(g, Ev.Gate)
+        if s.water.len > 0 { emit(g, Ev.Drain) }
+        effect_at(g, Fx.Gate, s.gate.x, s.gate.z)
+    }
+    update_weapon(g, dt, c.fire && !g.sprinting, c.weapon, c.reload)
+    update_machines(g, dt)
+    collect_pickups(g)
+    collect_caches(g)
+    if g.status == Status.Playing {
+        update_flood(g, dt)
+        update_lock(g, dt)
+        if world.open_sky(s) { update_waves(g, dt) }
+    }
+    if g.status == Status.Playing { update_finale(g, dt) }
+    update_world(g, dt)
+    if panel == Panel.Evacuation && g.status == Status.Playing {
+        if last_sector(g) {
+            advance_sector(g)
+        } else {
+            g.in_transit = true
+            g.transit = 0.0
+            emit(g, Ev.Hatch)
+            emit(g, Ev.Gate)
+        }
+    }
+}

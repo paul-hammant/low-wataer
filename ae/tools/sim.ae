@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Headless smoke route (tools/sim.lisp): the autopilot plays a mission
+// through ordinary game steps, with no window and no sound, and reports each
+// sector it enters and how the run ended.
+//
+//   ./run.sh sim 2        mission 2 (1-based); every mission when none is given
+import std.os
+import std.string
+import lowwater.world
+import lowwater.levels
+import lowwater.game
+import lowwater.pilot
+
+kind_name(k: MachineKind) -> string {
+    return match k {
+        Crawler -> "CRAWLER" Sentinel -> "SENTINEL" Skitter -> "SKITTER" Warden -> "WARDEN"
+        Eel -> "EEL" Drone -> "DRONE" Rig -> "RIG"
+    }
+}
+
+status_name(s: Status) -> string { return match s { Playing -> "PLAYING" Won -> "WON" Lost -> "LOST" } }
+
+// Plays mission INDEX (0-based); true when it is won with every machine destroyed.
+run_mission(c: *Campaign, index: int) -> bool {
+    g = game.begin_mission(c, index, Difficulty.Standard, 0)
+    p = pilot.pilot_new()
+    sector = -1
+    lowest = 100
+    damage = 0
+    frame = 0
+    println("MISSION ${index + 1} ${world.mission_at(c, index).name}")
+    while frame < 40000 && g.status == Status.Playing {
+        if g.sector_index != sector {
+            sector = g.sector_index
+            println("frame ${frame} enter sector ${sector} health ${g.health}")
+        }
+        k, dt = pilot.drive(p, g)
+        before = g.health
+        game.step(g, dt, k)
+        if g.health < before { damage = damage + before - g.health }
+        if g.health < lowest { lowest = g.health }
+        frame = frame + 1
+    }
+    alive = 0
+    for m in g.machines {
+        if m.health > 0 { alive = alive + 1 }
+    }
+    if g.status != Status.Won {
+        println("player ${g.x} ${g.z} finale ${g.finale as int} gate ${g.gate_open} flood ${g.flood} panel ${game.available_panel(g) as int}")
+        for m in g.machines {
+            if m.health > 0 { println("  ${kind_name(m.kind)} ${m.x} ${m.z} d${m.delay} mode ${m.mode as int}") }
+        }
+    }
+    println("RESULT ${status_name(g.status)} at frame ${frame} sector ${g.sector_index} lowest health ${lowest} total damage ${damage} alive ${alive}")
+    return g.status == Status.Won && alive == 0
+}
+
+main() {
+    c = levels.low_water()
+    first = 0
+    last = world.mission_count(c)
+    if os.args_count() > 1 {
+        n, _err = string.to_int(os.args_get(1))
+        first = n - 1
+        last = n
+    }
+    failed = 0
+    for i in first..last {
+        if !run_mission(c, i) { failed = failed + 1 }
+    }
+    if failed > 0 { exit(1) }
+}

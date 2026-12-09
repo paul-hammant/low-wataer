@@ -1,0 +1,801 @@
+// SPDX-FileCopyrightText: 2026 Anthony Green <green@moxielogic.com>
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The campaign: four missions, 21 sectors, from the Intake Station to the
+// Control Core. Each sector's map is read by lowwater.world when the campaign's
+// block closes:
+//
+//   #  wall            %  parapet (open sky)    1 2 3  walkway or stair, 0.4 m a step
+//   G  gate            B  cover block           ~  pool        w  pool hiding a skitter
+//   S  start           P  main control          Q  main control on a 1.2 m walkway
+//   X  exit hatch      Y  exit hatch on a walkway
+//   +  floor marker    K  breaker               T  crew log terminal     $  salvage cache
+//   L  lock chamber    v  valve in the chamber  V  valve outside it      D  lock gate
+//   c  crawler         a  crawler in ambush     d  skitter    s  sentinel    W  warden
+//   e  eel             f  drone                 R  the maintenance rig
+//   r q  the finale's reserve crawlers and skitters
+//
+// Routes are what the autopilot walks: `at` a tile, `use_at` a tile where it
+// works a control. `ceiling(column, row, columns, rows, height)` raises a tall
+// bay or lowers a crawlway.
+
+import lowwater.world
+import lowwater.world (campaign, mission, sector, map, row, panel_route, exit_route, at, use_at,
+    ceiling, crew_log, briefing, goal, outcome, epilogue, final_prompt, upgrade, scatter_sector,
+    harpoon_sector, flood_rates, rate, no_pumps, flood_cap, objective, approach, prompt, theme,
+    burst_main, sluice_wheel, tide_line, lockers, wall, gate_box, floor_box, water_box, marker_box,
+    start_at, panel_at, exit_at, crawler, sentinel, health, attack_time,
+    UPGRADE_MAGAZINE, UPGRADE_CHOKE, UPGRADE_QUICK_RELOAD, UPGRADE_PLATING)
+
+exports (low_water)
+
+low_water() -> *Campaign {
+    return campaign() {
+        mission("INTAKE STATION", "M1") {
+            briefing("02:14.  THE STORM SURGE HAS SHORTED THE BARRIER'S CONTROL CORE.")
+            briefing("ITS MAINTENANCE MACHINES ARE RUNNING THE FLOOD-EMERGENCY ROUTINE:")
+            briefing("SEAL EVERY SPACE, DEFEND EVERY SPACE.  THAT NOW MEANS AGAINST YOU.")
+            briefing("YOU ARE THE LAST TECHNICIAN ON SHIFT, AND THE INTAKE IS FLOODING.")
+            briefing("RUN THE PUMPS, CLEAR THE MACHINES, AND OPEN THE EVACUATION CHANNEL.")
+            goal("OPEN THE EVACUATION CHANNEL")
+            outcome("CHANNEL OPEN")
+            epilogue("THE CHANNEL HOLDS.  THE CORE IS STILL AWAKE.")
+            upgrade(UPGRADE_MAGAZINE, "EXTENDED CARBINE MAGAZINE")
+            scatter_sector(2)
+            flood_rates() { rate(0.010) rate(0.011) rate(0.012) rate(0.013) rate(0.014) rate(0.016) }
+
+            // The opening encounter, built wall by wall: a short lock with a
+            // floodgate across its middle.
+            sector("SERVICE LOCK") {
+                objective("DRAIN THE INTAKE")
+                approach("REACH THE SERVICE BULKHEAD")
+                prompt("CYCLE FLOODGATE")
+                theme(0)
+                wall(0.0, 1.5, -5.0, 0.4, 3.0, 10.0, 1)
+                wall(8.0, 1.5, -5.0, 0.4, 3.0, 10.0, 1)
+                wall(4.0, 1.5, 0.0, 8.0, 3.0, 0.4, 1)
+                wall(4.0, 1.5, -10.0, 8.0, 3.0, 0.4, 1)
+                wall(1.35, 1.5, -4.0, 2.7, 3.0, 0.45, 1)
+                wall(6.65, 1.5, -4.0, 2.7, 3.0, 0.45, 1)
+                wall(2.0, 0.7, -6.5, 1.3, 1.4, 1.3, 2)
+                gate_box(4.0, 1.5, -4.0, 2.6, 3.0, 0.45)
+                floor_box(4.0, -0.1, -5.0, 8.0, 0.2, 10.0)
+                water_box(4.0, 0.012, -7.0, 7.58, 0.018, 5.55)
+                for z in 1..10 { marker_box(4.0, 0.025, -(z as float), 0.14, 0.02, 0.42) }
+                start_at(4.0, -1.0)
+                panel_at(3.1, -3.73)
+                exit_at(4.0, -9.73)
+                crawler(5.6, -8.1) { health(3) }
+                sentinel(6.5, -9.0) { health(5) attack_time(0.4) }
+            }
+            sector("FILTER HALL") {
+                objective("FIND THE FILTER BYPASS")
+                approach("CROSS THE DRAINED FILTER BED")
+                prompt("OPEN FILTER BYPASS")
+                theme(1)
+                map() {
+                    row("###########")
+                    row("#X   a  ~ #")
+                    row("#   ~~  c #")
+                    row("#3333333  #")
+                    row("#     w~ w#")
+                    row("##G########")
+                    row("# +     P #")
+                    row("# + B    $#")
+                    row("#     B   #")
+                    row("#  T   S  #")
+                    row("###########")
+                }
+                panel_route() {
+                    at(7, 9)
+                    at(8, 6)
+                }
+                exit_route() {
+                    at(2, 4)
+                    at(8, 3)
+                    at(8, 1)
+                    at(1, 1)
+                }
+                ceiling(1, 1, 9, 4, 6.4)
+                ceiling(4, 6, 3, 2, 2.4)
+                crew_log("SHIFT LOG 01:52  -  SURGE ALARM.  THE CORE WANTS A FULL SEAL.")
+                crew_log("01:58  -  THE MAINTENANCE UNITS ARE IGNORING CREW BADGES.")
+                crew_log("02:03  -  REYES WENT FOR THE PUMPS.  NO ANSWER SINCE.")
+            }
+            sector("SCREEN RACKS") {
+                objective("REACH THE SCREEN HOIST")
+                approach("CROSS THE SCREEN RACKS")
+                prompt("LIFT THE SCREEN")
+                theme(1)
+                map() {
+                    row("###############")
+                    row("#  d        X #")
+                    row("#   d  s   +  #")
+                    row("##########  + #")
+                    row("#      ~ +  + #")
+                    row("#  + B   w  B #")
+                    row("###G###########")
+                    row("#  +      P   #")
+                    row("#  +   #  +   #")
+                    row("#  +   #  +   #")
+                    row("#  +   #  +   #")
+                    row("#  S  T   +   #")
+                    row("###############")
+                }
+                panel_route() {
+                    at(10, 11)
+                    at(10, 7)
+                }
+                exit_route() {
+                    at(3, 7)
+                    at(3, 4)
+                    at(12, 4)
+                    at(12, 1)
+                }
+                ceiling(1, 1, 13, 2, 5.6)
+                ceiling(5, 4, 5, 2, 2.4)
+                crew_log("THE SCREEN RACKS ARE CHOKED WITH STORM DEBRIS.")
+                crew_log("SKITTERS CLEAR THE BARS.  TONIGHT THEY ARE CLEARING US OUT.")
+                crew_log("I LEFT THE RACK SCATTERGUN BY THE HOIST.  TAKE IT.")
+            }
+            sector("SURGE GALLERY") {
+                objective("REACH THE SURGE ISOLATOR")
+                approach("REACH THE CONTROL LOCK")
+                prompt("ISOLATE THE SURGE")
+                theme(2)
+                map() {
+                    row("#############")
+                    row("#  d  w  c  #")
+                    row("# c  ~3   d #")
+                    row("#  B  3  w~X#")
+                    row("#     3     #")
+                    row("##G##########")
+                    row("# +      P  #")
+                    row("# + B     B #")
+                    row("#  K  B  K  #")
+                    row("#  S  T     #")
+                    row("#############")
+                }
+                panel_route() {
+                    at(3, 8)
+                    at(9, 8)
+                    at(9, 6)
+                }
+                exit_route() {
+                    at(2, 4)
+                    at(2, 1)
+                    at(10, 1)
+                    at(10, 2)
+                    at(11, 3)
+                }
+                ceiling(1, 1, 11, 4, 7.2)
+                ceiling(5, 8, 3, 1, 2.4)
+                ceiling(4, 6, 4, 2, 6.4)
+                burst_main(6, 6)
+                crew_log("BREAKERS WEST, THEN EAST, OR THE ISOLATOR WILL NOT TAKE.")
+                crew_log("THE CORE RE-ARMS THE SEALS FASTER THAN WE CAN TRIP THEM.")
+            }
+            sector("RELIEF MANIFOLD") {
+                objective("VENT THE RELIEF MANIFOLD")
+                approach("REACH THE EVACUATION RELAY")
+                prompt("VENT THE MANIFOLD")
+                theme(2)
+                map() {
+                    row("###############")
+                    row("# X           #")
+                    row("# +   s   c   #")
+                    row("# +  B    B + #")
+                    row("# + c    c  + #")
+                    row("# #########   #")
+                    row("############G##")
+                    row("# P         + #")
+                    row("# +     B   + #")
+                    row("# +  B   $  + #")
+                    row("# +         + #")
+                    row("#       T  S  #")
+                    row("###############")
+                }
+                panel_route() {
+                    at(2, 11)
+                    at(2, 7)
+                }
+                exit_route() {
+                    at(12, 7)
+                    at(12, 4)
+                    at(2, 4)
+                    at(2, 1)
+                }
+                ceiling(1, 1, 13, 4, 6.0)
+                ceiling(3, 8, 5, 3, 2.4)
+                crew_log("IF THE MANIFOLD DOES NOT VENT, THE INTAKE WALL GOES.")
+                crew_log("THE OTHERS MADE THE CHANNEL.  I STAYED FOR THE LAST VALVE.")
+            }
+            sector("EVACUATION CONTROL") {
+                objective("POWER THE EVACUATION RELAY")
+                approach("CLEAR THE CONTROL DECK")
+                prompt("POWER RELAY")
+                theme(3)
+                map() {
+                    row("#############")
+                    row("#  r qXq r  #")
+                    row("# s ~ + ~ s #")
+                    row("#   B + B   #")
+                    row("# c   +   c #")
+                    row("######G######")
+                    row("#  P  +     #")
+                    row("#  +  B     #")
+                    row("#  S   T    #")
+                    row("#############")
+                }
+                panel_route() {
+                    at(3, 6)
+                }
+                exit_route() {
+                    at(6, 6)
+                    at(6, 4)
+                    at(6, 2)
+                    at(6, 1)
+                }
+                ceiling(1, 1, 11, 4, 7.2)
+                ceiling(8, 6, 4, 3, 2.4)
+                crew_log("THE CHANNEL OPENS FROM THIS DECK.  THE CORE WILL FIGHT FOR IT.")
+                crew_log("IT PURGES THE DECK WHEN THE RELAY ARMS.  RELOAD WHILE IT FLOODS.")
+            }
+        }
+
+        mission("TIDAL LOCKS", "M2") {
+            briefing("THE RELAY IS LIVE, BUT THE CORE HAS SEALED THE TIDAL LOCKS.")
+            briefing("WARDEN UNITS GUARD THE VALVE GALLERIES BEHIND HEAVY SHIELDS.")
+            briefing("SOMETHING ELSE IS MOVING IN THE LOCK WATER.  THE LOGS CALL THEM EELS.")
+            briefing("FLOOD AND DRAIN THE CHAMBERS TO REACH THE UPPER WALKWAYS.")
+            briefing("OPEN THE SEA LOCK AND THE CORE'S OUTER ROUTE IS YOURS.")
+            goal("OPEN THE SEA LOCK")
+            outcome("SEA LOCK OPEN")
+            epilogue("THE LOCKS ARE OPEN.  THE ONLY WAY ON IS UP, INTO THE STORM.")
+            final_prompt("OPEN THE SEA LOCK")
+            upgrade(UPGRADE_CHOKE, "SCATTERGUN CHOKE")
+            harpoon_sector(3)
+            flood_rates() { rate(0.010) rate(0.011) rate(0.012) rate(0.013) rate(0.014) }
+            sector("LOCK APPROACH") {
+                objective("REACH THE LOCK CONTROL")
+                approach("CROSS TO THE UPPER LOCK")
+                prompt("OPEN THE UPPER LOCK")
+                theme(5)
+                map() {
+                    row("#############")
+                    row("#     X     #")
+                    row("#  c   B  s #")
+                    row("#  B  +     #")
+                    row("#  +    c   #")
+                    row("##G##########")
+                    row("#3Q33LLL#   #")
+                    row("#3333LvL#   #")
+                    row("#3333LLLD   #")
+                    row("#3333LLL#TS #")
+                    row("#############")
+                }
+                panel_route() {
+                    at(10, 8)
+                    at(8, 8)
+                    at(6, 8)
+                    use_at(6, 7)
+                    at(4, 7)
+                    at(2, 7)
+                    at(2, 6)
+                }
+                exit_route() {
+                    at(2, 4)
+                    at(6, 4)
+                    at(6, 2)
+                    at(6, 1)
+                }
+                ceiling(1, 1, 11, 4, 6.4)
+                ceiling(9, 6, 3, 2, 2.4)
+                ceiling(5, 6, 3, 4, 7.2)
+                sluice_wheel(6, 9)
+                crew_log("LOCK CHAMBERS: FLOOD TO RISE, DRAIN TO FALL.  SIMPLE.")
+                crew_log("THE UPPER CONTROL CAN ONLY BE REACHED ON THE WATER.")
+            }
+            sector("DROWNING CHAMBER") {
+                objective("OPEN THE CHAMBER GALLERY")
+                approach("SEAL THE CHAMBER")
+                prompt("OPEN THE GALLERY")
+                theme(5)
+                map() {
+                    row("###############")
+                    row("#X            #")
+                    row("#   ######### #")
+                    row("#   #LLLLLLL# #")
+                    row("# s #LcLWLcL# #")
+                    row("#   #LLLLLLL# #")
+                    row("#   ####D#### #")
+                    row("#     V       #")
+                    row("########G######")
+                    row("#  +   P      #")
+                    row("#  +    B     #")
+                    row("#  S  T       #")
+                    row("###############")
+                }
+                panel_route() {
+                    at(3, 9)
+                    at(7, 9)
+                }
+                exit_route() {
+                    at(8, 7)
+                    use_at(6, 7)
+                    at(2, 7)
+                    at(2, 1)
+                    at(1, 1)
+                }
+                ceiling(1, 1, 3, 7, 7.2)
+                ceiling(4, 7, 4, 1, 2.4)
+                tide_line()
+                lockers(1, 4)
+                crew_log("THREE UNITS ARE PARKED IN THE CHAMBER.  ITS VALVE IS OUTSIDE.")
+                crew_log("SALT WATER AND MOTORS DO NOT MIX.")
+            }
+            sector("VALVE GALLERY") {
+                objective("REACH THE GALLERY CONTROL")
+                approach("CLEAR THE VALVE GALLERY")
+                prompt("RELEASE THE GALLERY")
+                theme(5)
+                map() {
+                    row("#############")
+                    row("#  c     X  #")
+                    row("#   33333 c #")
+                    row("#   33333   #")
+                    row("#  W B+     #")
+                    row("#     +     #")
+                    row("######G######")
+                    row("#     3333Q3#")
+                    row("#  B  3  e $#")
+                    row("#  S 123  T #")
+                    row("#############")
+                }
+                panel_route() {
+                    at(4, 9)
+                    at(6, 9)
+                    at(6, 7)
+                    at(10, 7)
+                }
+                exit_route() {
+                    at(6, 5)
+                    at(10, 4)
+                    at(10, 1)
+                    at(9, 1)
+                }
+                ceiling(1, 1, 11, 5, 6.0)
+                ceiling(1, 7, 4, 1, 2.4)
+                crew_log("WARDENS TURN SLOWLY.  GET BEHIND THEM.")
+                crew_log("THEY VENT AFTER THEY STRIKE.  THAT IS YOUR WINDOW.")
+            }
+            sector("EEL CISTERN") {
+                objective("REACH THE CISTERN CONTROL")
+                approach("CROSS THE CISTERN")
+                prompt("OPEN THE CISTERN")
+                theme(5)
+                map() {
+                    row("#############")
+                    row("#  c   X    #")
+                    row("#  ~~~ ~~~ $#")
+                    row("#  ~w~ ~w~ B#")
+                    row("#  c  +     #")
+                    row("##########G##")
+                    row("#   #LLL33Q3#")
+                    row("#   DLvL3333#")
+                    row("#   #LeL3333#")
+                    row("#TS #eLL3333#")
+                    row("#############")
+                }
+                panel_route() {
+                    at(2, 7)
+                    at(4, 7)
+                    at(5, 7)
+                    use_at(6, 7)
+                    at(8, 7)
+                    at(10, 7)
+                    at(10, 6)
+                }
+                exit_route() {
+                    at(10, 4)
+                    at(7, 4)
+                    at(7, 1)
+                }
+                ceiling(1, 1, 11, 4, 6.4)
+                ceiling(1, 6, 3, 1, 2.4)
+                crew_log("SOMETHING CAME IN WITH THE TIDE.  LONG.  FAST.  IT GLOWS.")
+                crew_log("THEY ONLY HUNT IN DEEP WATER.  STAY OUT OF IT WHEN YOU CAN.")
+            }
+            sector("SEA LOCK") {
+                objective("ARM THE SEA LOCK")
+                approach("HOLD THE SEA LOCK")
+                prompt("ARM THE SEA LOCK")
+                theme(5)
+                map() {
+                    row("#############")
+                    row("#  q qXq q  #")
+                    row("# s   +   d #")
+                    row("#   3 +   B #")
+                    row("# W ~B+ ~ d #")
+                    row("######G######")
+                    row("#  P  +     #")
+                    row("#  +  B  B  #")
+                    row("#  S   T    #")
+                    row("#############")
+                }
+                panel_route() {
+                    at(3, 6)
+                }
+                exit_route() {
+                    at(6, 6)
+                    at(6, 4)
+                    at(6, 2)
+                    at(6, 1)
+                }
+                ceiling(1, 1, 11, 4, 7.2)
+                ceiling(8, 6, 4, 2, 2.4)
+                crew_log("ARM THE SEA LOCK AND THE OUTER ROUTE TO THE CORE OPENS.")
+                crew_log("THE CORE IS LISTENING ON EVERY CHANNEL.  SO AM I.")
+            }
+        }
+
+        mission("STORM DECK", "M3") {
+            briefing("THE ONLY WAY TO THE CORE NOW RUNS ACROSS THE BARRIER CREST.")
+            briefing("YOU WILL BE OUTSIDE, IN THE STORM, WITH WAVES BREAKING OVER THE DECK.")
+            briefing("THE CORE HAS LAUNCHED ITS INSPECTION DRONES.  THEY FLY IN THIS.")
+            briefing("TIME YOUR CROSSINGS BETWEEN THE WAVES.  DO NOT GET CAUGHT IN THE OPEN.")
+            briefing("REACH THE CORE ACCESS SHAFT AT THE FAR PIER.")
+            goal("REACH THE CORE ACCESS SHAFT")
+            outcome("SHAFT REACHED")
+            epilogue("THE STORM IS BEHIND YOU.  THE CORE IS BELOW.")
+            final_prompt("RIDE THE HOIST DOWN")
+            upgrade(UPGRADE_QUICK_RELOAD, "QUICK RELOAD")
+            flood_rates() { rate(0.008) rate(0.009) rate(0.010) rate(0.010) rate(0.011) }
+            sector("CREST ACCESS") {
+                objective("OPEN THE CREST BULKHEAD")
+                approach("CROSS THE CREST")
+                prompt("OPEN THE BULKHEAD")
+                theme(6)
+                map() {
+                    row("#############")
+                    row("%X      c   %")
+                    row("%%%%%%%%  f %")
+                    row("%    B    c %")
+                    row("%           %")
+                    row("###G#########")
+                    row("%  +     P  %")
+                    row("%     B   T %")
+                    row("%     S     %")
+                    row("#############")
+                }
+                panel_route() {
+                    at(9, 6)
+                }
+                exit_route() {
+                    at(3, 4)
+                    at(9, 3)
+                    at(9, 1)
+                    at(1, 1)
+                }
+                crew_log("THE CREST WALK IS THE ONLY DRY ROUTE LEFT TO THE CORE.")
+                crew_log("KEEP LOW BEHIND THE PARAPETS.  THE WIND WILL TRY TO TAKE YOU.")
+            }
+            sector("WAVE BREAK") {
+                objective("OPEN THE BREAKWATER GATE")
+                approach("CROSS THE WAVE BREAK")
+                prompt("OPEN THE BREAKWATER")
+                theme(6)
+                map() {
+                    row("###############")
+                    row("%  X          %")
+                    row("% B    d   B  %")
+                    row("%   B      d  %")
+                    row("%     f    B  %")
+                    row("%  B      B   %")
+                    row("###########G###")
+                    row("%   P      +  %")
+                    row("%      B   +  %")
+                    row("%  B      T  $%")
+                    row("%          S  %")
+                    row("###############")
+                }
+                panel_route() {
+                    at(4, 7)
+                }
+                exit_route() {
+                    at(11, 5)
+                    at(3, 1)
+                }
+                crew_log("WAVES ARE BREAKING CLEAN OVER THE DECK NOW.")
+                crew_log("GET BEHIND A BREAKWATER BLOCK WHEN THE HORN SOUNDS.")
+            }
+            sector("PYLON WALK") {
+                objective("OPEN THE PYLON GATE")
+                approach("CROSS UNDER THE PYLONS")
+                prompt("OPEN THE PYLON GATE")
+                theme(6)
+                map() {
+                    row("#############")
+                    row("%  X        %")
+                    row("%33333   c  %")
+                    row("%3  f   f  $%")
+                    row("%2     +    %")
+                    row("%1     +B c %")
+                    row("######G######")
+                    row("%  P  +  T  %")
+                    row("%  B  +  B  %")
+                    row("%     S     %")
+                    row("#############")
+                }
+                panel_route() {
+                    at(6, 7)
+                    at(3, 7)
+                }
+                exit_route() {
+                    at(6, 5)
+                    at(6, 1)
+                    at(3, 1)
+                }
+                crew_log("THE SERVICE WALKWAY GIVES YOU THE HIGH GROUND.")
+                crew_log("THE INSPECTION DRONES DO NOT CARE ABOUT HIGH GROUND.")
+            }
+            sector("SPRAY LINE") {
+                objective("OPEN THE SPRAY GATE")
+                approach("HOLD THE SPRAY LINE")
+                prompt("OPEN THE SPRAY GATE")
+                theme(6)
+                map() {
+                    row("#############")
+                    row("%  s      X %")
+                    row("%   %%%%%%%%%")
+                    row("%  d      s %")
+                    row("%%%%%%%%%   %")
+                    row("%       d   %")
+                    row("###G#########")
+                    row("%  +     P  %")
+                    row("%     T  B  %")
+                    row("%  S        %")
+                    row("#############")
+                }
+                panel_route() {
+                    at(3, 7)
+                    at(9, 7)
+                }
+                exit_route() {
+                    at(3, 5)
+                    at(10, 5)
+                    at(10, 3)
+                    at(2, 3)
+                    at(2, 1)
+                    at(10, 1)
+                }
+                crew_log("THE CORE SHAFT IS PAST THE NEXT BULKHEAD.")
+                crew_log("THE SENTRIES WATCH THE WHOLE LINE.  DO NOT STOP MOVING.")
+            }
+            sector("CORE SHAFT") {
+                objective("ARM THE SHAFT HOIST")
+                approach("HOLD THE SHAFT HEAD")
+                prompt("ARM THE SHAFT HOIST")
+                theme(6)
+                map() {
+                    row("#############")
+                    row("%    qXq    %")
+                    row("% f   +   f %")
+                    row("% B   +     %")
+                    row("% W  B+   d %")
+                    row("######G######")
+                    row("%  P  +  T  %")
+                    row("%  +  B     %")
+                    row("%  S        %")
+                    row("#############")
+                }
+                panel_route() {
+                    at(3, 6)
+                }
+                exit_route() {
+                    at(6, 6)
+                    at(6, 4)
+                    at(6, 2)
+                    at(6, 1)
+                }
+                crew_log("THE HOIST DROPS STRAIGHT INTO THE CORE HALLS.")
+                crew_log("ARM IT AND HOLD THE HEAD UNTIL THE CAGE IS UP.")
+            }
+        }
+
+        mission("CONTROL CORE", "M4") {
+            briefing("THE CORE HALLS ARE GOING UNDER.  THE CORE IS FLOODING ITSELF TO HOLD YOU OUT.")
+            briefing("ITS MAINTENANCE RIG STANDS BETWEEN YOU AND THE MASTER BREAKER.")
+            briefing("CLIMB AHEAD OF THE WATER.  KEEP MOVING.")
+            briefing("SHUT THE CORE DOWN AND THE MACHINES STOP.  THE BARRIER HOLDS.")
+            briefing("THIS IS THE LAST SHIFT.")
+            goal("SHUT DOWN THE CONTROL CORE")
+            outcome("CORE SHUT DOWN")
+            epilogue("THE MACHINES ARE STILL.  THE BARRIER HOLDS.  THE CITY SLEEPS THROUGH THE STORM.")
+            final_prompt("THROW THE MASTER BREAKER")
+            upgrade(UPGRADE_PLATING, "ARMOUR PLATING")
+            no_pumps()
+            flood_cap(2.0)
+            flood_rates() { rate(0.016) rate(0.018) rate(0.019) rate(0.020) rate(0.008) }
+            sector("CORE INTAKE") {
+                objective("OPEN THE CORE INTAKE")
+                approach("CLIMB TO THE UPPER HALL")
+                prompt("OPEN THE INTAKE GATE")
+                theme(7)
+                map() {
+                    row("#############")
+                    row("#33333Y33333#")
+                    row("#3  f   f  3#")
+                    row("#2 c     c 2#")
+                    row("#1   B+    1#")
+                    row("######G######")
+                    row("#33Q3  +    #")
+                    row("#3333  B    #")
+                    row("#3321  T S  #")
+                    row("#############")
+                }
+                panel_route() {
+                    at(5, 8)
+                    at(4, 8)
+                    at(2, 8)
+                    at(2, 6)
+                    at(3, 6)
+                }
+                exit_route() {
+                    at(6, 4)
+                    at(2, 4)
+                    at(1, 4)
+                    at(1, 2)
+                    at(1, 1)
+                    at(6, 1)
+                }
+                ceiling(1, 1, 11, 4, 6.4)
+                ceiling(9, 6, 3, 1, 2.4)
+                crew_log("THE PUMPS ARE DEAD.  THE CORE HAS OPENED ITS OWN FLOODGATES.")
+                crew_log("GET UP AND STAY UP.  THE FLOOR WILL NOT STAY DRY FOR LONG.")
+            }
+            sector("SERVER HALL") {
+                objective("OPEN THE SERVER HALL")
+                approach("CLIMB OVER THE RACKS")
+                prompt("OPEN THE HALL GATE")
+                theme(7)
+                map() {
+                    row("###############")
+                    row("#Y333333333333#")
+                    row("#  B  f  B  2 #")
+                    row("#  B  c  B  1 #")
+                    row("#     +       #")
+                    row("#######G#######")
+                    row("#   +   333Q3 #")
+                    row("# B + B 3     #")
+                    row("#   +   21 T  #")
+                    row("# S          $#")
+                    row("###############")
+                }
+                panel_route() {
+                    at(9, 9)
+                    at(9, 8)
+                    at(8, 8)
+                    at(8, 6)
+                    at(11, 6)
+                }
+                exit_route() {
+                    at(7, 4)
+                    at(12, 4)
+                    at(12, 3)
+                    at(12, 1)
+                    at(1, 1)
+                }
+                ceiling(1, 1, 13, 4, 5.6)
+                ceiling(1, 6, 3, 2, 2.4)
+                crew_log("EVERY RACK IN HERE IS RUNNING THE SAME ORDER: HOLD THE CORE.")
+                crew_log("IT IS NOT MALICE.  IT IS A FLOOD PLAN WITH NOBODY LEFT TO STOP IT.")
+            }
+            sector("COOLANT SHAFT") {
+                objective("OPEN THE COOLANT SHAFT")
+                approach("CLIMB ABOVE THE COOLANT")
+                prompt("OPEN THE SHAFT GATE")
+                theme(7)
+                map() {
+                    row("#############")
+                    row("#33333333333#")
+                    row("#3  e   e  3#")
+                    row("#2    W    Y#")
+                    row("#1      B   #")
+                    row("#########G###")
+                    row("#  P     +e #")
+                    row("#  +  B  +  #")
+                    row("#  S     T  #")
+                    row("#############")
+                }
+                panel_route() {
+                    at(3, 6)
+                }
+                exit_route() {
+                    at(9, 4)
+                    at(2, 4)
+                    at(1, 4)
+                    at(1, 2)
+                    at(1, 1)
+                    at(11, 1)
+                    at(11, 2)
+                    at(11, 3)
+                }
+                ceiling(1, 1, 11, 4, 8.0)
+                ceiling(4, 6, 4, 2, 2.4)
+                crew_log("THE COOLANT SHAFT IS FULL OF THE THINGS FROM THE LOCKS.")
+                crew_log("THEY FOLLOW THE WATER UP.  KEEP ABOVE IT.")
+            }
+            sector("MASTER BUS") {
+                objective("OPEN THE MASTER BUS")
+                approach("CROSS THE MASTER BUS")
+                prompt("OPEN THE BUS GATE")
+                theme(7)
+                map() {
+                    row("#############")
+                    row("#Y3333333333#")
+                    row("#  s    s  3#")
+                    row("#   B   c  2#")
+                    row("#      c   1#")
+                    row("###G#########")
+                    row("#  +    3Q33#")
+                    row("#$ +  B 3333#")
+                    row("#  T  S 1233#")
+                    row("#############")
+                }
+                panel_route() {
+                    at(7, 8)
+                    at(8, 8)
+                    at(10, 8)
+                    at(10, 7)
+                    at(9, 6)
+                }
+                exit_route() {
+                    at(3, 4)
+                    at(11, 4)
+                    at(11, 2)
+                    at(11, 1)
+                    at(1, 1)
+                }
+                ceiling(1, 1, 11, 4, 6.4)
+                ceiling(4, 6, 3, 1, 2.4)
+                crew_log("THE MAINTENANCE RIG IS IN THE CORE ROOM.  IT BUILT HALF OF THIS PLACE.")
+                crew_log("THE MASTER BREAKER IS BEHIND IT.  THERE IS NO OTHER WAY.")
+            }
+            sector("CONTROL CORE") {
+                objective("ENTER THE CORE CHAMBER")
+                approach("DESTROY THE MAINTENANCE RIG")
+                prompt("OPEN THE CORE CHAMBER")
+                theme(7)
+                map() {
+                    row("###############")
+                    row("#33333Y3333333#")
+                    row("#3           3#")
+                    row("#3           3#")
+                    row("#2     R     2#")
+                    row("#1           1#")
+                    row("#             #")
+                    row("#######G#######")
+                    row("#  P  +   T   #")
+                    row("#     S       #")
+                    row("###############")
+                }
+                panel_route() {
+                    at(3, 8)
+                }
+                exit_route() {
+                    at(7, 6)
+                    at(2, 6)
+                    at(1, 5)
+                    at(1, 3)
+                    at(1, 1)
+                    at(6, 1)
+                }
+                ceiling(1, 1, 13, 6, 8.0)
+                ceiling(9, 8, 5, 2, 2.4)
+                crew_log("ITS COOLANT CORES ARE THE ONLY SOFT PARTS.  THREE OF THEM.")
+                crew_log("WHEN THE BEAM COMES ROUND, GET OVER IT OR GET UP HIGH.")
+            }
+        }
+    }
+}

@@ -3,11 +3,14 @@
 //
 // Renders sectors and machines offscreen to PNGs for art review (--gallery):
 //   ./build.sh tools/gallery.ae gallery && ./build/gallery build/shots [mission sector]
+// LOW_WATER_RENDERER=vulkan draws them with Vulkan, into a target the tool
+// keeps (vulkan.target_create), as OpenGL draws into offscreen's.
 import std.os
 import std.string
 import std.fs
 import ae3d.core
 import ae3d.gl
+import ae3d.vulkan
 import ae3d.offscreen
 import ae3d.png
 import lowwater.world
@@ -19,12 +22,16 @@ import lowwater.view
 const W = 960
 const H = 540
 
+// The target's frame: OpenGL's offscreen target, or Vulkan's.
+var g_vk_target: *VKTarget = null
+
 shoot(v: *View, bk: *Backend, target: ptr, g: *Game, path: string, frames: int) {
     for _f in 0..frames {
         view.view_frame(v, g, 1.0 / 60.0, 0.0, 0.0)
         core.backend_render(bk, view.view_camera(v), v.sun)
     }
-    _ok = png.write(path, offscreen.target_pixels(target), W, H)
+    pixels = if g_vk_target != null { vulkan.target_pixels(g_vk_target) } else { offscreen.target_pixels(target) }
+    _ok = png.write(path, pixels, W, H)
     println("wrote ${path}")
 }
 
@@ -32,16 +39,41 @@ main() {
     out = "build/shots"
     if os.args_count() > 1 { out = os.args_get(1) }
     _m = fs.mkdir_p(out)
-    ctx = offscreen.context_create(W, H)
-    r = gl.renderer_new()
-    bk = gl.backend(r)
-    if !core.backend_init(&bk, ctx, W, H) {
-        println("gallery: no OpenGL")
-        exit(1)
+    asked = os.os_getenv("LOW_WATER_RENDERER")
+    on_vulkan = asked != null && asked == "vulkan"
+    target = null as ptr
+    renderer = null as ptr
+    bk = gl.backend(null as *GLRenderer)
+    if on_vulkan {
+        if !vulkan.available() {
+            println("gallery: no Vulkan driver (${vulkan.last_error()})")
+            exit(1)
+        }
+        vr = vulkan.renderer_new()
+        bk = vulkan.backend(vr)
+        if !core.backend_init(&bk, null, W, H) {
+            println("gallery: Vulkan would not start (${vulkan.last_error()})")
+            exit(1)
+        }
+        g_vk_target = vulkan.target_create(W, H)
+        if g_vk_target == null || !vulkan.renderer_set_target(vr, g_vk_target) {
+            println("gallery: no Vulkan target (${vulkan.last_error()})")
+            exit(1)
+        }
+        renderer = vr as ptr
+    } else {
+        ctx = offscreen.context_create(W, H)
+        r = gl.renderer_new()
+        bk = gl.backend(r)
+        if !core.backend_init(&bk, ctx, W, H) {
+            println("gallery: no OpenGL")
+            exit(1)
+        }
+        target = offscreen.target_create(W, H) as ptr
+        gl.renderer_set_target(r, target)
+        renderer = r as ptr
     }
-    target = offscreen.target_create(W, H)
-    gl.renderer_set_target(r, target)
-    v = view.view_new(r as ptr, W, H, "${out}/textures")
+    v = view.view_new(renderer, on_vulkan, W, H, "${out}/textures")
     view.view_resize(v, W, H)
     c = levels.low_water()
     only_m = -1

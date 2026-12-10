@@ -21,13 +21,14 @@ import std.mem
 import std.fs
 import ae3d.core
 import ae3d.gl
+import ae3d.vulkan
 import ae3d.loader
 import ae3d.png
 import ae3d.water
 import lowwater.world
 import lowwater.game
 
-exports (View, view_new, view_free, view_resize, view_frame, view_react, view_camera, flash_level,
+exports (View, view_new, backend_of, view_free, view_resize, view_frame, view_react, view_camera, flash_level,
          MATERIAL_COUNT, title_camera, set_title_mode)
 
 extern malloc(n: long) -> ptr
@@ -158,6 +159,7 @@ struct Batch {
 
 struct View {
     renderer: ptr
+    vulkan: bool                 // renderer is a *VKRenderer, not a *GLRenderer
     width: int
     height: int
     camera: *Camera
@@ -358,7 +360,7 @@ new_batch(v: *View, mat: int, level: int, blob: bool, capacity: int) -> *Batch {
 }
 
 gl_backend(v: *View, m: *Model) {
-    bk = gl.backend(v.renderer as *GLRenderer)
+    bk = backend_of(v)
     core.backend_add_model(&bk, m)
 }
 
@@ -435,7 +437,7 @@ sector_light(v: *View, x: float, y: float, z: float, radius: float, r: float, g:
     l = core.light_point(core.vec3(x, y, z), core.vec3(r, g, b), 1.0, radius)
     core.light_set_shadows(l, false)
     core.light_set_reach(l, radius)
-    bk = gl.backend(v.renderer as *GLRenderer)
+    bk = backend_of(v)
     core.backend_add_light(&bk, l)
     v.sector_lights.push(l as ptr)
 }
@@ -446,7 +448,7 @@ light(v: *View, x: float, y: float, z: float, radius: float, r: float, g: float,
     if v.pool_used >= v.pool.len {
         l = core.light_point(core.vec3(x, y, z), core.vec3(r, g, b), 1.0, radius)
         core.light_set_shadows(l, false)
-        bk = gl.backend(v.renderer as *GLRenderer)
+        bk = backend_of(v)
         core.backend_add_light(&bk, l)
         v.pool.push(l as ptr)
     }
@@ -464,7 +466,7 @@ end_lights(v: *View) {
 }
 
 clear_sector_lights(v: *View) {
-    bk = gl.backend(v.renderer as *GLRenderer)
+    bk = backend_of(v)
     for p in v.sector_lights {
         core.backend_remove_light(&bk, p as *Light)
         core.light_free(p as *Light)
@@ -474,9 +476,17 @@ clear_sector_lights(v: *View) {
 
 // ------------------------------------------------------------ setting up
 
-view_new(renderer: @keep ptr, width: int, height: int, texture_dir: string) -> *View {
+// The backend over the view's renderer, OpenGL's or Vulkan's.
+backend_of(v: *View) -> Backend {
+    if v.vulkan { return vulkan.backend(v.renderer as *VKRenderer) }
+    return gl.backend(v.renderer as *GLRenderer)
+}
+
+// `renderer` a started *GLRenderer, or a *VKRenderer when `on_vulkan`.
+view_new(renderer: @keep ptr, on_vulkan: bool, width: int, height: int, texture_dir: string) -> *View {
     v = heap.new(View)
     v.renderer = renderer
+    v.vulkan = on_vulkan
     v.width = width
     v.height = height
     v.texture_dir = texture_dir
@@ -493,7 +503,7 @@ view_new(renderer: @keep ptr, width: int, height: int, texture_dir: string) -> *
     core.camera_set_fov(v.camera, 69.9)
     v.sun = core.light_directional(core.vec3(0.25, -1.0, 0.35), core.vec3(0.5, 0.6, 0.65), 0.35)
     core.light_set_shadows(v.sun, false)
-    bk = gl.backend(renderer as *GLRenderer)
+    bk = backend_of(v)
     core.backend_set_post(&bk, true, true, 0.85, 0.55)
     core.backend_set_shadows(&bk, false)
     core.set_face_culling(true)
@@ -512,7 +522,7 @@ set_title_mode(v: *View, on: bool) { v.title = on }
 view_resize(v: *View, width: int, height: int) {
     v.width = width
     v.height = height
-    bk = gl.backend(v.renderer as *GLRenderer)
+    bk = backend_of(v)
     core.backend_update_viewport(&bk, width, height)
     core.camera_set_aspect(v.camera, (width as float) / (math.max_int(1, height) as float))
 }
@@ -876,7 +886,7 @@ build_sector(v: *View, g: *Game) {
 
 configure_atmosphere(v: *View, s: *Sector) {
     t = s.theme
-    bk = gl.backend(v.renderer as *GLRenderer)
+    bk = backend_of(v)
     fr = THEME_FOG[t * 3]
     fg = THEME_FOG[t * 3 + 1]
     fb = THEME_FOG[t * 3 + 2]

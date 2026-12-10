@@ -17,6 +17,8 @@
 import ui
 import ui (window, zstack, zstack_place, vstack, hstack, text, spacer, gpuview_create, gpuview_widget,
     gpuview_available, gpuview_on_realize, gpuview_on_render, gpuview_on_resize, gpuview_request_render,
+    native_view, native_view_widget, native_view_available, native_view_kind, native_view_handle,
+    on_native_view_realize, on_native_view_resize, on_native_view_pixels,
     canvas_create, canvas_widget, canvas_on_key, canvas_on_key_release, canvas_on_move, canvas_on_click,
     canvas_on_release, canvas_on_right_press, canvas_on_right_release, canvas_on_pointer_delta,
     canvas_capture_pointer, canvas_on_scroll, canvas_on_resize, canvas_clear,
@@ -32,6 +34,7 @@ import std.time
 import std.fs
 import ae3d.core
 import ae3d.gl
+import ae3d.vulkan
 import lowwater.world
 import lowwater.levels
 import lowwater.game
@@ -103,6 +106,8 @@ struct App {
     wheel: int
     // The picture and the sound.
     gpu: int
+    native: int                  // the native view Vulkan presents into, 0 on OpenGL
+    on_vulkan: bool
     canvas: int
     renderer: ptr
     view: *View
@@ -1227,6 +1232,19 @@ layout(a: *App) {
 
 // ------------------------------------------------------------ the 3D view
 
+// Vulkan, presenting into a native view, where the toolkit has one whose
+// handle a Vulkan surface is made from alone (a Win32 HWND, an AppKit NSView)
+// and there is a driver; OpenGL in a GPU view otherwise, or when
+// LOW_WATER_RENDERER=opengl asks for it.
+wants_vulkan() -> bool {
+    asked = os_getenv("LOW_WATER_RENDERER")
+    if asked != null && asked == "opengl" { return false }
+    if native_view_available() != 1 { return false }
+    kind = native_view_kind()
+    if kind != 1 && kind != 2 { return false }
+    return vulkan.available()
+}
+
 realize(a: *App) {
     r = gl.renderer_new()
     bk = gl.backend(r)
@@ -1236,8 +1254,41 @@ realize(a: *App) {
     }
     a.renderer = r as ptr
     dir = cache_dir()
-    a.view = view.view_new(r as ptr, a.px_w, a.px_h, "${dir}/textures")
+    a.view = view.view_new(r as ptr, false, a.px_w, a.px_h, "${dir}/textures")
     view.view_resize(a.view, a.px_w, a.px_h)
+}
+
+// The native view has a handle and a size: Vulkan's swapchain is made over it.
+realize_vulkan(a: *App) {
+    if !vulkan.set_native_window(native_view_kind(), null, native_view_handle(a.native)) {
+        println("low-water: Vulkan would not take the view (${vulkan.last_error()})")
+        return
+    }
+    r = vulkan.renderer_new()
+    bk = vulkan.backend(r)
+    if !core.backend_init(&bk, null, a.px_w, a.px_h) {
+        println("low-water: the Vulkan renderer would not start (${vulkan.last_error()})")
+        return
+    }
+    a.renderer = r as ptr
+    dir = cache_dir()
+    a.view = view.view_new(r as ptr, true, a.px_w, a.px_h, "${dir}/textures")
+    view.view_resize(a.view, a.px_w, a.px_h)
+}
+
+// What the native view shows, for the driver: the frame drawn again with a
+// capture armed and read back, RGBA at the view's w x h, or null.
+shown(a: *App, w: int, h: int) -> ptr {
+    if a.view == null || !vulkan.request_capture() { return null }
+    bk = view.backend_of(a.view)
+    tries = 0
+    while tries < 4 && !vulkan.capture_ready() {
+        core.backend_render(&bk, view.view_camera(a.view), a.view.sun)
+        tries = tries + 1
+    }
+    if !vulkan.capture_ready() { return null }
+    if vulkan.capture_width() != w || vulkan.capture_height() != h { return null }
+    return vulkan.capture_pixels()
 }
 
 render(a: *App) {
@@ -1251,7 +1302,7 @@ render(a: *App) {
         game.step(g, 0.0, game.controls())
     }
     view.view_frame(a.view, g, dt, a.mouse_x, a.mouse_y)
-    bk = gl.backend(a.renderer as *GLRenderer)
+    bk = view.backend_of(a.view)
     core.backend_render(&bk, view.view_camera(a.view), a.view.sun)
 }
 
@@ -1347,20 +1398,39 @@ main() {
     a.w = WIDTH as float
     a.h = HEIGHT as float
 
+    a.on_vulkan = wants_vulkan()
     window("Low Water", WIDTH, HEIGHT) {
         a.stage = zstack() {
             weight(1)
-            a.gpu = gpuview_create(WIDTH, HEIGHT)
-            fill_width(gpuview_widget(a.gpu))
-            fill_height(gpuview_widget(a.gpu))
-            _l = a11y_label(gpuview_widget(a.gpu), "sector view")
-            gpuview_on_realize(a.gpu) callback { realize(a) }
-            gpuview_on_resize(a.gpu) callback |w: int, h: int| {
-                a.px_w = w
-                a.px_h = h
-                if a.view != null { view.view_resize(a.view, w, h) }
+            if a.on_vulkan {
+                a.native = native_view(WIDTH, HEIGHT)
+                fill_width(native_view_widget(a.native))
+                fill_height(native_view_widget(a.native))
+                _nl = a11y_label(native_view_widget(a.native), "sector view")
+                on_native_view_realize(a.native) callback |w: int, h: int| {
+                    a.px_w = w
+                    a.px_h = h
+                    realize_vulkan(a)
+                }
+                on_native_view_resize(a.native) callback |w: int, h: int| {
+                    a.px_w = w
+                    a.px_h = h
+                    if a.view != null { view.view_resize(a.view, w, h) }
+                }
+                on_native_view_pixels(a.native) callback |w: int, h: int| { return shown(a, w, h) }
+            } else {
+                a.gpu = gpuview_create(WIDTH, HEIGHT)
+                fill_width(gpuview_widget(a.gpu))
+                fill_height(gpuview_widget(a.gpu))
+                _l = a11y_label(gpuview_widget(a.gpu), "sector view")
+                gpuview_on_realize(a.gpu) callback { realize(a) }
+                gpuview_on_resize(a.gpu) callback |w: int, h: int| {
+                    a.px_w = w
+                    a.px_h = h
+                    if a.view != null { view.view_resize(a.view, w, h) }
+                }
+                gpuview_on_render(a.gpu) callback |_dt: float| { render(a) }
             }
-            gpuview_on_render(a.gpu) callback |_dt: float| { render(a) }
 
             a.hud_box = build_hud(a)
             a.title_box = build_title(a)
@@ -1432,7 +1502,9 @@ main() {
             sound.pump(a.mixer, listener)
             refresh_text(a)
             draw_hud(a)
-            gpuview_request_render(a.gpu)
+            // A GPU view draws when asked; Vulkan presents into the native
+            // view straight from the frame.
+            if a.on_vulkan { render(a) } else { gpuview_request_render(a.gpu) }
         }
         if os_getenv("AETHER_UI_TEST_PORT") != null { enable_test_server(9222) }
     }

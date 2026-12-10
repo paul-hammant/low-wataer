@@ -69,10 +69,18 @@ aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 ./run.sh check                     # the rules: 26 checks
 ./run.sh check_sound               # the sound: 3 checks
 ./run.sh sim                       # the autopilot through every mission, headless
-./tests/run_specs.sh               # AetherUIDriver: 9 specs against the running game
+./tests/run_specs.sh               # AetherUIDriver: 11 specs against the running game
 ./build/low-water --smoke          # the autopilot plays all four missions in the window
 ./build.sh tools/gallery.ae gallery && ./build/gallery build/shots
 ```
+
+The sector view is Ae3D's Vulkan renderer presenting into an aether-ui
+`native_view` where the toolkit has one a Vulkan surface is made from
+alone (AppKit, Win32) and there is a Vulkan driver; it is the OpenGL
+renderer in a `gpuview` everywhere else (GTK, Android, UIKit today).
+`LOW_WATER_RENDERER=opengl` keeps OpenGL anywhere; the gallery draws with
+OpenGL unless `LOW_WATER_RENDERER=vulkan`, which draws into a Vulkan target
+it keeps.
 
 The score is read from `../assets/music` (`LOW_WATER_MUSIC` overrides).
 Progress is kept in `$XDG_DATA_HOME/low-water/progress.txt`.

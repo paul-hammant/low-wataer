@@ -116,16 +116,7 @@ main() {
         spec.it("draws the sector into the GPU view") callback {
             body = uidriver.get_body("/gpuview/1/pixel?x=640&y=500")
             spec.assert_contains(body, "pixel", "a pixel read back")
-            // Headless the GPU view renders into an FBO of aether-ui's, and
-            // Ae3D's renderer binds framebuffer 0 for its output instead of
-            // the one it was handed (GAPS.md): nothing lands. Checked with a
-            // window on screen (AETHER_UI_HEADLESS= ./tests/run_specs.sh).
-            hl = os.getenv("AETHER_UI_HEADLESS")
-            if hl != null && string.length(hl) > 0 {
-                println("      (headless: not checked, see GAPS.md)")
-            } else {
-                spec.assert_false(string.contains(body, "\"pixel\":0}") == 1, "not black: ${body}")
-            }
+            spec.assert_false(string.contains(body, "\"pixel\":0}") == 1, "not black: ${body}")
         }
 
         spec.it("unlocks every mission with the campaign code") callback {

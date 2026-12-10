@@ -150,31 +150,10 @@ struct Tracer {
     life: float
 }
 
-// A box of the sector's dressing, kept to be drawn again every frame.
-struct Kept {
-    x: float
-    y: float
-    z: float
-    w: float
-    h: float
-    d: float
-    mat: int
-    glow: float
-    yaw: float
-}
-
 struct Batch {
     model: *Model
     count: int
     capacity: int
-    // The extent of the instances' centres, and the largest half-size.
-    x0: float
-    x1: float
-    y0: float
-    y1: float
-    z0: float
-    z1: float
-    reach: float
 }
 
 struct View {
@@ -184,10 +163,10 @@ struct View {
     camera: *Camera
     sun: *Light
     texture_dir: string
-    // Batches by key (material, glow level, blob). The sector's dressing is
-    // kept as a list and drawn into them with what moves, every frame.
+    // Batches by key (material, glow level, blob): the sector's dressing,
+    // filled once when it is entered, and what moves, refilled every frame.
+    fixed: ptr[]
     moving: ptr[]
-    kept: Kept[]
     // Lights: the sector's own, and a pool refilled each frame.
     sector_lights: ptr[]
     pool: ptr[]
@@ -388,14 +367,15 @@ batch_for(v: *View, moving: bool, mat: int, glow: float, blob: bool) -> *Batch {
     if KIND[mat] == 6 { level = 0 }
     key = mat * GLOW_LEVELS + level
     if blob { key = key + BLOB_FLAG }
-    if v.moving[key] == null {
+    table = if moving { v.moving } else { v.fixed }
+    if table[key] == null {
         cap = 2048
         if blob { cap = 512 }
         b = new_batch(v, mat, level, blob, cap)
-        v.moving[key] = b as ptr
+        table[key] = b as ptr
         return b
     }
-    return v.moving[key] as *Batch
+    return table[key] as *Batch
 }
 
 // A box centred at X Y Z, W along its own x, H up, D along its own z; ROLL
@@ -409,35 +389,15 @@ put(v: *View, moving: bool, x: float, y: float, z: float, w: float, h: float, d:
     if roll != 0.0 { q = core.quat_mul(q, core.quat_rotate(roll, core.vec3(0.0, 0.0, 1.0))) }
     core.model_set_instance_transform(b.model, b.count, core.vec3(x, y, z), core.vec3(w, h, d), q)
     core.model_set_instance_color(b.model, b.count, ALBEDO[mat * 3], ALBEDO[mat * 3 + 1], ALBEDO[mat * 3 + 2])
-    grow(b, x, y, z, 0.5 * math.max_float(w, math.max_float(h, d)))
-}
-
-grow(b: *Batch, x: float, y: float, z: float, half: float) {
-    if b.count == 0 {
-        b.x0 = x
-        b.x1 = x
-        b.y0 = y
-        b.y1 = y
-        b.z0 = z
-        b.z1 = z
-    } else {
-        b.x0 = math.min_float(b.x0, x)
-        b.x1 = math.max_float(b.x1, x)
-        b.y0 = math.min_float(b.y0, y)
-        b.y1 = math.max_float(b.y1, y)
-        b.z0 = math.min_float(b.z0, z)
-        b.z1 = math.max_float(b.z1, z)
-    }
-    b.reach = math.max_float(b.reach, half)
     b.count = b.count + 1
 }
 
-// Static dressing, recorded once a sector.
+// Static dressing, into the fixed batches once a sector.
 fixed_box(v: *View, x: float, y: float, z: float, w: float, h: float, d: float, mat: int, glow: float) {
-    v.kept.push(Kept { x: x, y: y, z: z, w: w, h: h, d: d, mat: mat, glow: glow, yaw: 0.0 })
+    put(v, false, x, y, z, w, h, d, mat, glow, 0.0, 0.0, false)
 }
 fixed_turned(v: *View, x: float, y: float, z: float, w: float, h: float, d: float, mat: int, glow: float, yaw: float) {
-    v.kept.push(Kept { x: x, y: y, z: z, w: w, h: h, d: d, mat: mat, glow: glow, yaw: yaw })
+    put(v, false, x, y, z, w, h, d, mat, glow, yaw, 0.0, false)
 }
 // What moves, refilled every frame.
 box(v: *View, x: float, y: float, z: float, w: float, h: float, d: float, mat: int, glow: float, yaw: float) {
@@ -455,9 +415,7 @@ flush(table: ptr[]) {
         if p != null {
             b = p as *Batch
             core.model_set_instance_draw_count(b.model, b.count)
-            // ae3d's instance bounds sit at the origin here; the batch knows its own.
-            b.model.bounding_center = core.vec3((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0, (b.z0 + b.z1) / 2.0)
-            b.model.bounding_radius = 0.5 * math.sqrt(sq(b.x1 - b.x0) + sq(b.y1 - b.y0) + sq(b.z1 - b.z0)) + b.reach
+            core.model_recalculate_bounds(b.model)
         }
     }
 }
@@ -467,7 +425,6 @@ clear_batches(table: ptr[]) {
         if p != null {
             b = p as *Batch
             b.count = 0
-            b.reach = 0.0
         }
     }
 }
@@ -523,6 +480,7 @@ view_new(renderer: @keep ptr, width: int, height: int, texture_dir: string) -> *
     v.width = width
     v.height = height
     v.texture_dir = texture_dir
+    v.fixed = make([]ptr, BLOB_FLAG * 2)
     v.moving = make([]ptr, BLOB_FLAG * 2)
     v.built_mission = -1
     v.built_sector = -1
@@ -878,7 +836,7 @@ dress_pieces(v: *View, g: *Game, s: *Sector) {
 
 // Build the static batches and lights for the sector the game is in.
 build_sector(v: *View, g: *Game) {
-    v.kept = make([]Kept, 0)
+    clear_batches(v.fixed)
     clear_sector_lights(v)
     s = game.current_sector(g)
     accent = (g.sector_index + 2 * g.mission) % 7
@@ -910,6 +868,7 @@ build_sector(v: *View, g: *Game) {
             }
         }
     }
+    flush(v.fixed)
     v.built_mission = g.mission
     v.built_sector = g.sector_index
     configure_atmosphere(v, s)
@@ -1572,7 +1531,7 @@ held(v: *View, g: *Game, eye: Vec3, x: float, y: float, z: float, w: float, h: f
     q = core.quat_mul(core.quat_rotate(-(yaw + turn), core.vec3(0.0, 1.0, 0.0)), core.quat_rotate(pitch, core.vec3(1.0, 0.0, 0.0)))
     core.model_set_instance_transform(b.model, b.count, core.vec3(px, py, pz), core.vec3(w, h, d), q)
     core.model_set_instance_color(b.model, b.count, ALBEDO[mat * 3], ALBEDO[mat * 3 + 1], ALBEDO[mat * 3 + 2])
-    grow(b, px, py, pz, 0.5)
+    b.count = b.count + 1
 }
 
 draw_weapon(v: *View, g: *Game, eye: Vec3, mouse_x: float, mouse_y: float) {
@@ -1951,7 +1910,6 @@ view_frame(v: *View, g: *Game, dt: float, mouse_x: float, mouse_y: float) {
     if v.built_mission != g.mission || v.built_sector != g.sector_index { build_sector(v, g) }
     clear_batches(v.moving)
     v.pool_used = 0
-    for k in v.kept { box(v, k.x, k.y, k.z, k.w, k.h, k.d, k.mat, k.glow, k.yaw) }
     update_storm(v, g, dt)
     draw_markers(v, g)
     draw_controls(v, g)

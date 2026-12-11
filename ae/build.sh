@@ -6,11 +6,15 @@
 #   ./build.sh proto/proto.ae proto -> build/proto
 #
 # ae3d and aether-ui are sibling checkouts: AE3D_ROOT and AETHER_UI_ROOT
-# override where they are (default /Users/paul/scm/ae3d, ../aether-ui of it).
+# override where they are (default ../../ae3d, a lab lane's sibling, else ~/scm/ae3d;
+# and ../aether-ui of it).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="${AE3D_ROOT:-$HERE/../../../scm/ae3d}"
+# On a lab lane (aelane) the three checkouts are siblings: <root>/low-water,
+# <root>/ae3d and <root>/aether-ui.
+ROOT="${AE3D_ROOT:-$HERE/../../ae3d}"
+[ -d "$ROOT" ] || ROOT="$HERE/../../../scm/ae3d"
 [ -d "$ROOT" ] || ROOT="$HOME/scm/ae3d"
 ROOT="$(cd "$ROOT" && pwd)"
 UI_ROOT="${AETHER_UI_ROOT:-$ROOT/../aether-ui}"
@@ -100,8 +104,9 @@ cc_seconds=$((SECONDS - started))
     $AETHER_COMPILE_FLAGS $(ae3d_runtime_link_flags "$AETHER_LIBS") $(ae3d_program_flags) $PLATFORM_LIBS \
     -o "$OUT"
 echo "built: $OUT (aetherc ${aetherc_seconds}s, cc ${cc_seconds}s)"
-# The engine's library is found beside the program (@rpath / $ORIGIN).
-for lib in "$ROOT"/build/libae3d_native.* "$ROOT"/build/ae3d_native.dll; do
+# The engine's library is found beside the program (@rpath / $ORIGIN), and
+# on Windows the Aether runtime's DLL too, which the loader looks for there.
+for lib in "$ROOT"/build/libae3d_native.* "$ROOT"/build/ae3d_native.dll "$ROOT"/build/aether_runtime.dll; do
     [ -f "$lib" ] && cp -f "$lib" "$HERE/build/"
 done
 true

@@ -101,9 +101,26 @@ Progress is kept in `$XDG_DATA_HOME/low-water/progress.txt`.
 
 ## What was run where
 
-macOS 27 (Apple M6, OpenGL 4.1 over Metal): every command above passes.
-Linux and Windows build paths are in `build.sh` (aether-ui's GTK4 and Win32
-backends) but have not been run.
+- **macOS 27** (Apple M6, OpenGL 4.1 over Metal): every command above passes.
+- **Linux, CachyOS** (GTK 4.24 on Wayland, Intel ADL-N, OpenGL 4.6 core):
+  every command above passes. The specs and `--smoke` run on the GPU under a
+  headless weston, with the window shown:
+  `AETHER_UI_HEADLESS= ./tests/under_weston.sh ./tests/run_specs.sh`.
+- **Linux, Ubuntu 22.04** (GTK 4.6, llvmpipe): it builds, the checks and the
+  autopilot pass, and the sector draws, but at a frame every six seconds or so
+  on the software renderer, too slow for the specs.
+- **Windows 11** (MSYS2 MINGW64, lavapipe registered as the Vulkan driver):
+  it builds, the checks pass, the autopilot's route matches Linux frame for
+  frame, and `LOW_WATER_RENDERER=vulkan ./build/gallery` draws every sector
+  with Vulkan. aether-ui's Win32 backend has no GPU view, so the game draws
+  only with Vulkan in a native view there; presenting into the window was
+  not proven (the lab machine has no one logged in, and lavapipe's present
+  fails from an SSH session).
+
+Needed besides the toolchain: GLFW (ae3d links it everywhere; MSYS2's
+`mingw-w64-x86_64-glfw`), and on Linux GTK 4 and epoxy. The lab lanes keep
+ae3d and aether-ui beside the low-water checkout, which `build.sh` and
+`run_specs.sh` look for first.
 
 ## Not ported yet
 

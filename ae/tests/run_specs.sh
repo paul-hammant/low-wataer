@@ -6,7 +6,9 @@
 # tests/lib/uidriver.ae is the driver's client).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-UI_ROOT="${AETHER_UI_ROOT:-$HOME/scm/aether-ui}"
+# On a lab lane (aelane) aether-ui is a sibling of the low-water checkout.
+UI_ROOT="${AETHER_UI_ROOT:-$HERE/../../aether-ui}"
+[ -d "$UI_ROOT" ] || UI_ROOT="$HOME/scm/aether-ui"
 PORT="${PORT:-$((20000 + RANDOM % 20000))}"
 [ -x "$HERE/build/low-water" ] || "$HERE/build.sh"
 DATA="$(mktemp -d)"

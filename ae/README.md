@@ -53,7 +53,7 @@ every one of the 21 sectors offscreen the same way.
 
 The Lisp wrote a sector as a quoted list handed to `sector-from-map`; here it
 is a block, and what it holds is said inside it
-([closures-and-builder-dsl.md](../../../scm/aether/docs/closures-and-builder-dsl.md)):
+([closures-and-builder-dsl.md](https://github.com/aether-lang-dev/aether/blob/main/docs/closures-and-builder-dsl.md)):
 
 ```aether
 sector("FILTER HALL") {

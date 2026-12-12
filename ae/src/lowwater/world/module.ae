@@ -41,7 +41,7 @@ exports (
     box, wbox_top, overlaps, ray_box, tile_point, theme_wall_material, open_sky,
     machine_height, machine_new, ceiling_height, set_piece, has_set_piece,
     campaign, mission, sector, map, row, panel_route, exit_route, at, use_at,
-    ceiling, crew_log, briefing, goal, outcome, epilogue, final_prompt, upgrade,
+    ceiling, log, briefing, goal, outcome, epilogue, final_prompt, upgrade,
     scatter_sector, harpoon_sector, flood_rates, rate, no_pumps, flood_cap,
     objective, approach, prompt, theme, burst_main, sluice_wheel, tide_line, lockers,
     wall, gate_box, floor_box, water_box, marker_box, start_at, panel_at, exit_at,
@@ -392,7 +392,7 @@ objective(_ctx: ptr, text: string) { (_ctx as *Sector).objective = text }
 approach(_ctx: ptr, text: string) { (_ctx as *Sector).approach = text }
 prompt(_ctx: ptr, text: string) { (_ctx as *Sector).prompt = "E  ${text}" }
 theme(_ctx: ptr, t: int) { (_ctx as *Sector).theme = t }
-crew_log(_ctx: ptr, line: string) {
+log(_ctx: ptr, line: string) {
     o = _ctx as *Sector
     o.log.push(line)
 }

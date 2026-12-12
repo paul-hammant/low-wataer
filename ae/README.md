@@ -64,7 +64,7 @@ sector("FILTER HALL") {
     }
     panel_route() { at(7, 9) at(8, 6) }
     ceiling(1, 1, 9, 4, 6.4)
-    crew_log("SHIFT LOG 01:52  -  SURGE ALARM.  THE CORE WANTS A FULL SEAL.")
+    log("SHIFT LOG 01:52  -  SURGE ALARM.  THE CORE WANTS A FULL SEAL.")
 }
 ```
 
@@ -79,7 +79,7 @@ tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) d
 
 ## Build, run, test
 
-Needs the Aether toolchain (`ae`, 0.983 used), and checkouts of ae3d and
+Needs the Aether toolchain (`ae`, 0.984 used), and checkouts of ae3d and
 aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 `AETHER_UI_ROOT` override).
 
@@ -121,12 +121,12 @@ Progress is kept in `$XDG_DATA_HOME/low-water/progress.txt`.
 
 ## What was run where
 
-Last run 2026-12-12, on release 1.2.2 with Aether 0.983.0, ae3d `b3c72ecf`
+Last run 2026-12-12, on release 1.2.2 with Aether 0.984.0, ae3d `e1ce3497`
 and aether-ui `466fb5da`: on macOS the build, `check` (26), `check_sound` (3)
 and `sim` (won at frame 4912); on CachyOS all of those, the 11 specs and
 `--smoke` under a headless weston, and the gallery (22 sectors). The route
 ends on the same frame on both. Earlier runs, on the lines below, were on
-Aether 0.975.
+Aether 0.975. 0.984.0 is the first the port needs: GAPS rows 7 and 11.
 
 - **macOS 27** (Apple M6, OpenGL 4.1 over Metal): every command above passes.
 - **Linux, CachyOS** (GTK 4.24 on Wayland, Intel ADL-N, OpenGL 4.6 core):

@@ -21,7 +21,7 @@
 
 import lowwater.world
 import lowwater.world (campaign, mission, sector, map, row, panel_route, exit_route, at, use_at,
-    ceiling, crew_log, briefing, goal, outcome, epilogue, final_prompt, upgrade, scatter_sector,
+    ceiling, log, briefing, goal, outcome, epilogue, final_prompt, upgrade, scatter_sector,
     harpoon_sector, flood_rates, rate, no_pumps, flood_cap, objective, approach, prompt, theme,
     burst_main, sluice_wheel, tide_line, lockers, wall, gate_box, floor_box, water_box, marker_box,
     start_at, panel_at, exit_at, crawler, sentinel, health, attack_time,
@@ -98,9 +98,9 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 9, 4, 6.4)
                 ceiling(4, 6, 3, 2, 2.4)
-                crew_log("SHIFT LOG 01:52  -  SURGE ALARM.  THE CORE WANTS A FULL SEAL.")
-                crew_log("01:58  -  THE MAINTENANCE UNITS ARE IGNORING CREW BADGES.")
-                crew_log("02:03  -  REYES WENT FOR THE PUMPS.  NO ANSWER SINCE.")
+                log("SHIFT LOG 01:52  -  SURGE ALARM.  THE CORE WANTS A FULL SEAL.")
+                log("01:58  -  THE MAINTENANCE UNITS ARE IGNORING CREW BADGES.")
+                log("02:03  -  REYES WENT FOR THE PUMPS.  NO ANSWER SINCE.")
             }
             sector("SCREEN RACKS") {
                 objective("REACH THE SCREEN HOIST")
@@ -134,9 +134,9 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 13, 2, 5.6)
                 ceiling(5, 4, 5, 2, 2.4)
-                crew_log("THE SCREEN RACKS ARE CHOKED WITH STORM DEBRIS.")
-                crew_log("SKITTERS CLEAR THE BARS.  TONIGHT THEY ARE CLEARING US OUT.")
-                crew_log("I LEFT THE RACK SCATTERGUN BY THE HOIST.  TAKE IT.")
+                log("THE SCREEN RACKS ARE CHOKED WITH STORM DEBRIS.")
+                log("SKITTERS CLEAR THE BARS.  TONIGHT THEY ARE CLEARING US OUT.")
+                log("I LEFT THE RACK SCATTERGUN BY THE HOIST.  TAKE IT.")
             }
             sector("SURGE GALLERY") {
                 objective("REACH THE SURGE ISOLATOR")
@@ -172,8 +172,8 @@ low_water() -> *Campaign {
                 ceiling(5, 8, 3, 1, 2.4)
                 ceiling(4, 6, 4, 2, 6.4)
                 burst_main(6, 6)
-                crew_log("BREAKERS WEST, THEN EAST, OR THE ISOLATOR WILL NOT TAKE.")
-                crew_log("THE CORE RE-ARMS THE SEALS FASTER THAN WE CAN TRIP THEM.")
+                log("BREAKERS WEST, THEN EAST, OR THE ISOLATOR WILL NOT TAKE.")
+                log("THE CORE RE-ARMS THE SEALS FASTER THAN WE CAN TRIP THEM.")
             }
             sector("RELIEF MANIFOLD") {
                 objective("VENT THE RELIEF MANIFOLD")
@@ -207,8 +207,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 13, 4, 6.0)
                 ceiling(3, 8, 5, 3, 2.4)
-                crew_log("IF THE MANIFOLD DOES NOT VENT, THE INTAKE WALL GOES.")
-                crew_log("THE OTHERS MADE THE CHANNEL.  I STAYED FOR THE LAST VALVE.")
+                log("IF THE MANIFOLD DOES NOT VENT, THE INTAKE WALL GOES.")
+                log("THE OTHERS MADE THE CHANNEL.  I STAYED FOR THE LAST VALVE.")
             }
             sector("EVACUATION CONTROL") {
                 objective("POWER THE EVACUATION RELAY")
@@ -238,8 +238,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 11, 4, 7.2)
                 ceiling(8, 6, 4, 3, 2.4)
-                crew_log("THE CHANNEL OPENS FROM THIS DECK.  THE CORE WILL FIGHT FOR IT.")
-                crew_log("IT PURGES THE DECK WHEN THE RELAY ARMS.  RELOAD WHILE IT FLOODS.")
+                log("THE CHANNEL OPENS FROM THIS DECK.  THE CORE WILL FIGHT FOR IT.")
+                log("IT PURGES THE DECK WHEN THE RELAY ARMS.  RELOAD WHILE IT FLOODS.")
             }
         }
 
@@ -293,8 +293,8 @@ low_water() -> *Campaign {
                 ceiling(9, 6, 3, 2, 2.4)
                 ceiling(5, 6, 3, 4, 7.2)
                 sluice_wheel(6, 9)
-                crew_log("LOCK CHAMBERS: FLOOD TO RISE, DRAIN TO FALL.  SIMPLE.")
-                crew_log("THE UPPER CONTROL CAN ONLY BE REACHED ON THE WATER.")
+                log("LOCK CHAMBERS: FLOOD TO RISE, DRAIN TO FALL.  SIMPLE.")
+                log("THE UPPER CONTROL CAN ONLY BE REACHED ON THE WATER.")
             }
             sector("DROWNING CHAMBER") {
                 objective("OPEN THE CHAMBER GALLERY")
@@ -331,8 +331,8 @@ low_water() -> *Campaign {
                 ceiling(4, 7, 4, 1, 2.4)
                 tide_line()
                 lockers(1, 4)
-                crew_log("THREE UNITS ARE PARKED IN THE CHAMBER.  ITS VALVE IS OUTSIDE.")
-                crew_log("SALT WATER AND MOTORS DO NOT MIX.")
+                log("THREE UNITS ARE PARKED IN THE CHAMBER.  ITS VALVE IS OUTSIDE.")
+                log("SALT WATER AND MOTORS DO NOT MIX.")
             }
             sector("VALVE GALLERY") {
                 objective("REACH THE GALLERY CONTROL")
@@ -366,8 +366,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 11, 5, 6.0)
                 ceiling(1, 7, 4, 1, 2.4)
-                crew_log("WARDENS TURN SLOWLY.  GET BEHIND THEM.")
-                crew_log("THEY VENT AFTER THEY STRIKE.  THAT IS YOUR WINDOW.")
+                log("WARDENS TURN SLOWLY.  GET BEHIND THEM.")
+                log("THEY VENT AFTER THEY STRIKE.  THAT IS YOUR WINDOW.")
             }
             sector("EEL CISTERN") {
                 objective("REACH THE CISTERN CONTROL")
@@ -403,8 +403,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 11, 4, 6.4)
                 ceiling(1, 6, 3, 1, 2.4)
-                crew_log("SOMETHING CAME IN WITH THE TIDE.  LONG.  FAST.  IT GLOWS.")
-                crew_log("THEY ONLY HUNT IN DEEP WATER.  STAY OUT OF IT WHEN YOU CAN.")
+                log("SOMETHING CAME IN WITH THE TIDE.  LONG.  FAST.  IT GLOWS.")
+                log("THEY ONLY HUNT IN DEEP WATER.  STAY OUT OF IT WHEN YOU CAN.")
             }
             sector("SEA LOCK") {
                 objective("ARM THE SEA LOCK")
@@ -434,8 +434,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 11, 4, 7.2)
                 ceiling(8, 6, 4, 2, 2.4)
-                crew_log("ARM THE SEA LOCK AND THE OUTER ROUTE TO THE CORE OPENS.")
-                crew_log("THE CORE IS LISTENING ON EVERY CHANNEL.  SO AM I.")
+                log("ARM THE SEA LOCK AND THE OUTER ROUTE TO THE CORE OPENS.")
+                log("THE CORE IS LISTENING ON EVERY CHANNEL.  SO AM I.")
             }
         }
 
@@ -477,8 +477,8 @@ low_water() -> *Campaign {
                     at(9, 1)
                     at(1, 1)
                 }
-                crew_log("THE CREST WALK IS THE ONLY DRY ROUTE LEFT TO THE CORE.")
-                crew_log("KEEP LOW BEHIND THE PARAPETS.  THE WIND WILL TRY TO TAKE YOU.")
+                log("THE CREST WALK IS THE ONLY DRY ROUTE LEFT TO THE CORE.")
+                log("KEEP LOW BEHIND THE PARAPETS.  THE WIND WILL TRY TO TAKE YOU.")
             }
             sector("WAVE BREAK") {
                 objective("OPEN THE BREAKWATER GATE")
@@ -506,8 +506,8 @@ low_water() -> *Campaign {
                     at(11, 5)
                     at(3, 1)
                 }
-                crew_log("WAVES ARE BREAKING CLEAN OVER THE DECK NOW.")
-                crew_log("GET BEHIND A BREAKWATER BLOCK WHEN THE HORN SOUNDS.")
+                log("WAVES ARE BREAKING CLEAN OVER THE DECK NOW.")
+                log("GET BEHIND A BREAKWATER BLOCK WHEN THE HORN SOUNDS.")
             }
             sector("PYLON WALK") {
                 objective("OPEN THE PYLON GATE")
@@ -536,8 +536,8 @@ low_water() -> *Campaign {
                     at(6, 1)
                     at(3, 1)
                 }
-                crew_log("THE SERVICE WALKWAY GIVES YOU THE HIGH GROUND.")
-                crew_log("THE INSPECTION DRONES DO NOT CARE ABOUT HIGH GROUND.")
+                log("THE SERVICE WALKWAY GIVES YOU THE HIGH GROUND.")
+                log("THE INSPECTION DRONES DO NOT CARE ABOUT HIGH GROUND.")
             }
             sector("SPRAY LINE") {
                 objective("OPEN THE SPRAY GATE")
@@ -569,8 +569,8 @@ low_water() -> *Campaign {
                     at(2, 1)
                     at(10, 1)
                 }
-                crew_log("THE CORE SHAFT IS PAST THE NEXT BULKHEAD.")
-                crew_log("THE SENTRIES WATCH THE WHOLE LINE.  DO NOT STOP MOVING.")
+                log("THE CORE SHAFT IS PAST THE NEXT BULKHEAD.")
+                log("THE SENTRIES WATCH THE WHOLE LINE.  DO NOT STOP MOVING.")
             }
             sector("CORE SHAFT") {
                 objective("ARM THE SHAFT HOIST")
@@ -598,8 +598,8 @@ low_water() -> *Campaign {
                     at(6, 2)
                     at(6, 1)
                 }
-                crew_log("THE HOIST DROPS STRAIGHT INTO THE CORE HALLS.")
-                crew_log("ARM IT AND HOLD THE HEAD UNTIL THE CAGE IS UP.")
+                log("THE HOIST DROPS STRAIGHT INTO THE CORE HALLS.")
+                log("ARM IT AND HOLD THE HEAD UNTIL THE CAGE IS UP.")
             }
         }
 
@@ -651,8 +651,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 11, 4, 6.4)
                 ceiling(9, 6, 3, 1, 2.4)
-                crew_log("THE PUMPS ARE DEAD.  THE CORE HAS OPENED ITS OWN FLOODGATES.")
-                crew_log("GET UP AND STAY UP.  THE FLOOR WILL NOT STAY DRY FOR LONG.")
+                log("THE PUMPS ARE DEAD.  THE CORE HAS OPENED ITS OWN FLOODGATES.")
+                log("GET UP AND STAY UP.  THE FLOOR WILL NOT STAY DRY FOR LONG.")
             }
             sector("SERVER HALL") {
                 objective("OPEN THE SERVER HALL")
@@ -688,8 +688,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 13, 4, 5.6)
                 ceiling(1, 6, 3, 2, 2.4)
-                crew_log("EVERY RACK IN HERE IS RUNNING THE SAME ORDER: HOLD THE CORE.")
-                crew_log("IT IS NOT MALICE.  IT IS A FLOOD PLAN WITH NOBODY LEFT TO STOP IT.")
+                log("EVERY RACK IN HERE IS RUNNING THE SAME ORDER: HOLD THE CORE.")
+                log("IT IS NOT MALICE.  IT IS A FLOOD PLAN WITH NOBODY LEFT TO STOP IT.")
             }
             sector("COOLANT SHAFT") {
                 objective("OPEN THE COOLANT SHAFT")
@@ -723,8 +723,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 11, 4, 8.0)
                 ceiling(4, 6, 4, 2, 2.4)
-                crew_log("THE COOLANT SHAFT IS FULL OF THE THINGS FROM THE LOCKS.")
-                crew_log("THEY FOLLOW THE WATER UP.  KEEP ABOVE IT.")
+                log("THE COOLANT SHAFT IS FULL OF THE THINGS FROM THE LOCKS.")
+                log("THEY FOLLOW THE WATER UP.  KEEP ABOVE IT.")
             }
             sector("MASTER BUS") {
                 objective("OPEN THE MASTER BUS")
@@ -759,8 +759,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 11, 4, 6.4)
                 ceiling(4, 6, 3, 1, 2.4)
-                crew_log("THE MAINTENANCE RIG IS IN THE CORE ROOM.  IT BUILT HALF OF THIS PLACE.")
-                crew_log("THE MASTER BREAKER IS BEHIND IT.  THERE IS NO OTHER WAY.")
+                log("THE MAINTENANCE RIG IS IN THE CORE ROOM.  IT BUILT HALF OF THIS PLACE.")
+                log("THE MASTER BREAKER IS BEHIND IT.  THERE IS NO OTHER WAY.")
             }
             sector("CONTROL CORE") {
                 objective("ENTER THE CORE CHAMBER")
@@ -793,8 +793,8 @@ low_water() -> *Campaign {
                 }
                 ceiling(1, 1, 13, 6, 8.0)
                 ceiling(9, 8, 5, 2, 2.4)
-                crew_log("ITS COOLANT CORES ARE THE ONLY SOFT PARTS.  THREE OF THEM.")
-                crew_log("WHEN THE BEAM COMES ROUND, GET OVER IT OR GET UP HIGH.")
+                log("ITS COOLANT CORES ARE THE ONLY SOFT PARTS.  THREE OF THEM.")
+                log("WHEN THE BEAM COMES ROUND, GET OVER IT OR GET UP HIGH.")
             }
         }
     }

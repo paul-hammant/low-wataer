@@ -1057,15 +1057,6 @@ refresh_results(a: *App, g: *Game) {
 
 // ------------------------------------------------------------ the HUD's shapes
 
-// One of two colours. A colour chosen with `c = if on { RED } else { WHITE }`
-// is kept as three ints by aetherc (GAPS row 11): RED's doubles are copied
-// into it, and `rect` read past it, so the crosshair, hit markers and water
-// bar were drawn in garbage colours. Passed straight to a call, it is right.
-either(on: bool, yes: float[], no: float[]) -> float[] {
-    if on { return yes }
-    return no
-}
-
 rect(a: *App, x: float, y: float, w: float, h: float, c: float[], alpha: float) {
     canvas_fill_rect(a.canvas, x, y, w, h, c[0], c[1], c[2], alpha)
 }
@@ -1114,7 +1105,7 @@ draw_hud(a: *App) {
         // The crosshair, opening with recoil and closing while aiming.
         gap = math.round(4.0 + 7.0 * (1.0 - g.aim) + 40.0 * g.flash_time + (if g.weapon == Weapon.Scatter { 8.0 } else { 0.0 }))
         al = 0.9 - 0.55 * g.aim
-        col = either(g.hit_time > 0.0, RED, WHITE)
+        col = if g.hit_time > 0.0 { RED } else { WHITE }
         cx = math.round(W / 2.0)
         cy = math.round(H / 2.0)
         rect(a, cx - 1.0, cy - 1.0, 2.0, 2.0, col, al)
@@ -1126,7 +1117,7 @@ draw_hud(a: *App) {
             crit = g.crit_time > 0.0
             size = if crit { 3.0 } else { 2.0 }
             far = if crit { 17 } else { 12 }
-            hc = either(crit, AMBER, WHITE)
+            hc = if crit { AMBER } else { WHITE }
             ha = if crit { math.min_float(1.0, g.crit_time / 0.12) } else { g.hit_time / 0.12 }
             for i in 6..far {
                 d = i as float
@@ -1192,7 +1183,7 @@ draw_hud(a: *App) {
         rect(a, bx + 16.0 * (i as float), by, 14.0, 6.0, [0.2, 0.24, 0.26], 0.9)
         rect(a, bx + 16.0 * (i as float), by, 14.0 * f, 6.0, if g.health < 35 { RED } else { TEAL }, 0.95)
     }
-    wc = either(g.pumping > 0.0, TEAL, either(g.flood > 0.9 || game.head_under(g), RED, BLUE))
+    wc = if g.pumping > 0.0 { TEAL } else if g.flood > 0.9 || game.head_under(g) { RED } else { BLUE }
     rect(a, bx, by - 64.0, 160.0, 4.0, [0.12, 0.16, 0.18], 0.8)
     rect(a, bx, by - 64.0, 160.0 * math.min_float(1.0, g.flood / 1.4), 4.0, wc, 0.95)
     rect(a, bx + 80.0, by - 68.0, 1.0, 8.0, DIM, 0.9)

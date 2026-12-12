@@ -15,7 +15,7 @@ import std.math
 import lowwater.world
 import lowwater.game
 
-exports (Pilot, pilot_new, drive, aim_height)
+exports (Pilot, pilot_new, drive, aim_height, aim_point, aim_at)
 
 struct Pilot {
     frame: int

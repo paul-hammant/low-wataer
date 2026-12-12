@@ -1,0 +1,553 @@
+// Low Water's scripting runner: a RexxAE script drives one game, headless,
+// through LW_* functions, and every one of them goes through the game's own
+// rules (game.step and friends), as the autopilot and the window do.
+//
+//   ./run.sh script examples/first-contact.rexx
+//
+// Missions and sectors are counted from 1, as the HUD counts them. Each
+// function returns a value a script can test: a string, a number, or an
+// object (LW_STATE().health) or array of them (LW_MACHINES()[1].kind).
+//
+//   LW_MISSIONS()               [{number, name, code, sectors}]
+//   LW_START(mission [, difficulty])   a fresh run; 'relaxed' 'standard' 'hard'
+//   LW_SECTOR(sector)           skip to a sector, as the level select does
+//   LW_STATE()                  where the player is and how the run stands
+//   LW_MACHINES()               [{number, kind, x, z, health, mode, alive}]
+//   LW_LOG()                    the sector terminal's lines, when in reach
+//   LW_EVENTS()                 {name: count} of game events since last asked
+//   LW_WAIT(frames)             step the game with nothing pressed
+//   LW_MOVE(frames, forward, strafe)   walk, each -1..1
+//   LW_TURN(degrees)            turn right by DEGREES (left when negative)
+//   LW_FACE(x, z)               face a point on the deck
+//   LW_AIM(machine)             face a machine's weak point, as the pilot aims
+//   LW_SIGHT(machine)           true when the machine is awake and in clear sight
+//   LW_PLACES()                 {start, panel, exit, breaker, valve, terminal, caches}
+//   LW_GOTO(x, z [, frames])    walk there round the walls; true on arrival
+//   LW_PRESS(control [, frames])   fire use reload jump crouch sprint aim
+//   LW_WEAPON(number)           1 sidearm, 2 carbine, 3 scattergun, 4 harpoon
+//   LW_AUTOPILOT(frames [, until])   let the autopilot play; until 'sector' or 'end'
+//   LW_RETRY()                  after a loss, back to the checkpoint
+//
+// A reserve of -1 is the sidearm's: it never runs dry.
+// Each stepping function returns how many frames it ran; it stops early
+// when the run ends.
+import std.fs
+import std.json
+import std.math
+import std.os
+import std.string
+import rexxae
+import lowwater.world
+import lowwater.levels
+import lowwater.game
+import lowwater.pilot
+
+// States the RexxAE embedding API reports from rexxae_step.
+const REXX_ERROR = -1
+const REXX_DONE = 0
+const REXX_SAY = 1
+const REXX_COMMAND = 2
+const REXX_RUNNABLE = 3
+const REXX_FUNCTION = 4
+
+const FRAME = 0.016666667      // the window's frame, 1/60 s
+const MAX_FRAMES = 200000      // the most frames one call may ask for
+const MAX_SLICES = 20000        // RexxAE slices of 256 clauses (some seconds) before a script is stopped
+
+struct Session {
+    campaign: *Campaign
+    g: *Game                   // null until LW_START
+    p: *Pilot
+    seen: int[]                // events by Ev since LW_EVENTS last read them
+}
+
+// ------------------------------------------------------------------ names
+
+ev_name(e: Ev) -> string {
+    return match e {
+        Checkpoint -> "Checkpoint" Victory -> "Victory" Defeat -> "Defeat" Gate -> "Gate"
+        Hatch -> "Hatch" MachineDeath -> "MachineDeath" Hit -> "Hit" Crit -> "Crit"
+        CoreBurst -> "CoreBurst" RigDown -> "RigDown" Shot -> "Shot" CarbineShot -> "CarbineShot"
+        ScatterShot -> "ScatterShot" HarpoonShot -> "HarpoonShot" DryFire -> "DryFire"
+        Reload -> "Reload" Switch -> "Switch" Shield -> "Shield" Impact -> "Impact"
+        Pickup -> "Pickup" Damage -> "Damage" Warning -> "Warning"
+        SentinelWarning -> "SentinelWarning" CrawlerStep -> "CrawlerStep"
+        SkitterStep -> "SkitterStep" Pounce -> "Pounce" Slam -> "Slam" DroneFire -> "DroneFire"
+        BeamCut -> "BeamCut" Emerge -> "Emerge" EelStrike -> "EelStrike"
+        SentinelFire -> "SentinelFire" Surge -> "Surge" Flood -> "Flood" Drain -> "Drain"
+        FloodAlarm -> "FloodAlarm" WaveWarning -> "WaveWarning" Wave -> "Wave"
+        WaveHit -> "WaveHit" Jump -> "Jump" Land -> "Land" Footstep -> "Footstep"
+        FootstepWater -> "FootstepWater" Breaker -> "Breaker"
+    }
+}
+const EV_COUNT = 44
+
+kind_name(k: MachineKind) -> string {
+    return match k {
+        Crawler -> "crawler" Sentinel -> "sentinel" Skitter -> "skitter" Warden -> "warden"
+        Eel -> "eel" Drone -> "drone" Rig -> "rig"
+    }
+}
+
+mode_name(m: Mode) -> string {
+    return match m {
+        Idle -> "idle" Windup -> "windup" Pounce -> "pounce" Recover -> "recover"
+        Vent -> "vent" Strike -> "strike" Dive -> "dive"
+    }
+}
+
+status_name(s: Status) -> string { return match s { Playing -> "playing" Won -> "won" Lost -> "lost" } }
+
+finale_name(f: Finale) -> string {
+    return match f { NoFinale -> "none" Defend -> "defend" Purge -> "purge" Reserve -> "reserve" Ready -> "ready" }
+}
+
+panel_name(p: Panel) -> string {
+    return match p {
+        NoPanel -> "none" Breaker -> "breaker" ValveFill -> "valve-fill" ValveDrain -> "valve-drain"
+        Pumps -> "pumps" PumpsLocked -> "pumps-locked" PumpsCharging -> "pumps-charging"
+        Gate -> "gate" GateLocked -> "gate-locked" Sealed -> "sealed" HatchSealed -> "hatch-sealed"
+        Evacuation -> "evacuation"
+    }
+}
+
+// ---------------------------------------------------------------- stepping
+
+note_events(s: *Session) {
+    for e in s.g.events { s.seen[e.kind as int] = s.seen[e.kind as int] + 1 }
+}
+
+// Steps the game FRAMES times with controls C; the presses (fire, use, ...)
+// only on the first. Returns the frames run, fewer when the run ended.
+hold(s: *Session, frames: int, c: Controls) -> int {
+    n = 0
+    k = c
+    while n < frames && s.g.status == Status.Playing {
+        game.step(s.g, FRAME, k)
+        note_events(s)
+        n = n + 1
+        k.fire = false
+        k.interact = false
+        k.reload = false
+        k.jump = false
+        k.weapon = -1
+    }
+    return n
+}
+
+// ---------------------------------------------------------------- arguments
+
+arg_count(args: ptr) -> int { return json.json_array_size(args) }
+
+arg_int(args: ptr, i: int, low: int, high: int) -> (int, bool) {
+    v = json.json_array_get_raw(args, i)
+    if json.json_type(v) != json.JSON_NUMBER { return 0, false }
+    n = json.json_get_number(v)
+    if n != math.floor(n) || n < low as float || n > high as float { return 0, false }
+    return n as int, true
+}
+
+arg_number(args: ptr, i: int) -> (float, bool) {
+    v = json.json_array_get_raw(args, i)
+    if json.json_type(v) != json.JSON_NUMBER { return 0.0, false }
+    return json.json_get_number(v), true
+}
+
+arg_text(args: ptr, i: int) -> string {
+    v = json.json_array_get_raw(args, i)
+    if json.json_type(v) != json.JSON_STRING { return "" }
+    text, _ = json.get_string(v)
+    return string.to_lower(text)
+}
+
+// ------------------------------------------------------------------ replies
+
+missions(s: *Session) -> (string, string) {
+    list = json.arr()
+    defer json.json_free(list)
+    for i in 0..world.mission_count(s.campaign) {
+        m = world.mission_at(s.campaign, i)
+        o = json.obj()
+        _ = json.set(o, "number", json.from_int(i + 1))
+        _ = json.set(o, "name", json.str(m.name))
+        _ = json.set(o, "code", json.str(m.code))
+        _ = json.set(o, "sectors", json.from_int(world.sector_count(m)))
+        _ = json.push(list, o)
+    }
+    return json.encode(list)
+}
+
+alive_machines(g: *Game) -> int {
+    n = 0
+    for m in g.machines {
+        if m.health > 0 { n = n + 1 }
+    }
+    return n
+}
+
+run_state(s: *Session) -> (string, string) {
+    g = s.g
+    o = json.obj()
+    defer json.json_free(o)
+    m = game.current_mission(g)
+    sector = game.current_sector(g)
+    _ = json.set(o, "mission", json.from_int(g.mission + 1))
+    _ = json.set(o, "missionName", json.str(m.name))
+    _ = json.set(o, "sector", json.from_int(g.sector_index + 1))
+    _ = json.set(o, "sectors", json.from_int(game.sector_count(g)))
+    _ = json.set(o, "sectorName", json.str(sector.label))
+    _ = json.set(o, "objective", json.str(sector.objective))
+    _ = json.set(o, "status", json.str(status_name(g.status)))
+    _ = json.set(o, "difficulty", json.str(string.to_lower(game.difficulty_label(g.difficulty))))
+    _ = json.set(o, "time", json.num(g.time))
+    _ = json.set(o, "health", json.from_int(g.health))
+    _ = json.set(o, "x", json.num(g.x))
+    _ = json.set(o, "z", json.num(g.z))
+    _ = json.set(o, "heading", json.num(g.yaw * 180.0 / world.PI))
+    _ = json.set(o, "weapon", json.str(string.to_lower(game.weapon_label(g.weapon))))
+    _ = json.set(o, "loaded", json.from_int(game.loaded_rounds(g)))
+    reserve = game.reserve_rounds(g, g.weapon)
+    if reserve >= 1000000 { reserve = -1 }
+    _ = json.set(o, "reserve", json.from_int(reserve))
+    _ = json.set(o, "flood", json.num(g.flood))
+    _ = json.set(o, "water", json.num(game.water_depth(g)))
+    _ = json.set(o, "headUnder", json.boolean(if game.head_under(g) { 1 } else { 0 }))
+    _ = json.set(o, "gateOpen", json.boolean(if g.gate_open { 1 } else { 0 }))
+    _ = json.set(o, "inTransit", json.boolean(if g.in_transit { 1 } else { 0 }))
+    _ = json.set(o, "panel", json.str(panel_name(game.available_panel(g))))
+    _ = json.set(o, "finale", json.str(finale_name(g.finale)))
+    _ = json.set(o, "machines", json.from_int(alive_machines(g)))
+    _ = json.set(o, "holding", json.from_int(game.holding_machines(g)))
+    _ = json.set(o, "caches", json.from_int(game.mission_cache_count_found(g)))
+    _ = json.set(o, "shots", json.from_int(g.shots))
+    _ = json.set(o, "hits", json.from_int(g.shots_hit))
+    return json.encode(o)
+}
+
+machines(s: *Session) -> (string, string) {
+    list = json.arr()
+    defer json.json_free(list)
+    i = 0
+    for m in s.g.machines {
+        i = i + 1
+        o = json.obj()
+        _ = json.set(o, "number", json.from_int(i))
+        _ = json.set(o, "kind", json.str(kind_name(m.kind)))
+        _ = json.set(o, "x", json.num(m.x))
+        _ = json.set(o, "z", json.num(m.z))
+        _ = json.set(o, "health", json.from_int(m.health))
+        _ = json.set(o, "mode", json.str(mode_name(m.mode)))
+        _ = json.set(o, "alive", json.boolean(if m.health > 0 { 1 } else { 0 }))
+        _ = json.set(o, "distance", json.num(math.sqrt((m.x - s.g.x) * (m.x - s.g.x) + (m.z - s.g.z) * (m.z - s.g.z))))
+        _ = json.push(list, o)
+    }
+    return json.encode(list)
+}
+
+terminal(s: *Session) -> (string, string) {
+    list = json.arr()
+    defer json.json_free(list)
+    for line in game.terminal_log(s.g) { _ = json.push(list, json.str(line)) }
+    return json.encode(list)
+}
+
+events(s: *Session) -> (string, string) {
+    o = json.obj()
+    defer json.json_free(o)
+    for i in 0..EV_COUNT {
+        if s.seen[i] > 0 {
+            _ = json.set(o, ev_name(i as Ev), json.from_int(s.seen[i]))
+            s.seen[i] = 0
+        }
+    }
+    return json.encode(o)
+}
+
+// Awake, within the autopilot's 13 m, and no wall between the eye and its weak point.
+in_sight(g: *Game, m: *Machine) -> bool {
+    if !game.machine_active(g, m) { return false }
+    tx, tz = pilot.aim_point(g, m)
+    dx = tx - g.x
+    dz = tz - g.z
+    d = math.sqrt(dx * dx + dz * dz)
+    if d < 0.31 || d > 13.0 { return false }
+    ey = game.eye_height(g)
+    dy = pilot.aim_height(m) - ey
+    len = math.sqrt(d * d + dy * dy)
+    return game.ray_hit_wall(g, g.x, ey, g.z, dx / len, dy / len, dz / len, len - 0.3) >= len - 0.3
+}
+
+point(x: float, z: float) -> ptr {
+    o = json.obj()
+    _ = json.set(o, "x", json.num(x))
+    _ = json.set(o, "z", json.num(z))
+    return o
+}
+
+// Where the sector's controls are: PANEL opens the gate, EXIT is the hatch,
+// BREAKER the next one still to reset (absent when none is left).
+places(g: *Game) -> (string, string) {
+    sector = game.current_sector(g)
+    o = json.obj()
+    defer json.json_free(o)
+    _ = json.set(o, "start", point(sector.start.x, sector.start.z))
+    _ = json.set(o, "panel", point(sector.panel.x, sector.panel.z))
+    _ = json.set(o, "exit", point(sector.exit.x, sector.exit.z))
+    if g.breakers_reset < sector.breakers.len {
+        b = sector.breakers[g.breakers_reset]
+        _ = json.set(o, "breaker", point(b.x, b.z))
+    }
+    if sector.has_valve { _ = json.set(o, "valve", point(sector.valve.x, sector.valve.z)) }
+    if sector.has_terminal { _ = json.set(o, "terminal", point(sector.terminal.x, sector.terminal.z)) }
+    caches = json.arr()
+    for c in sector.caches { _ = json.push(caches, point(c.x, c.z)) }
+    _ = json.set(o, "caches", caches)
+    return json.encode(o)
+}
+
+// Walk toward X Z round the walls, as a machine finds its way, until within
+// arm's reach of it or FRAMES run out.
+go_to(s: *Session, args: ptr) -> (string, string) {
+    x, ok1 = arg_number(args, 0)
+    z, ok2 = arg_number(args, 1)
+    if !ok1 || !ok2 { return "null", "LW_GOTO expects an x and a z" }
+    frames = 1200
+    if arg_count(args) > 2 {
+        n, ok = arg_int(args, 2, 1, MAX_FRAMES)
+        if !ok { return "null", "LW_GOTO expects whole frames from 1 to ${MAX_FRAMES}" }
+        frames = n
+    }
+    g = s.g
+    n = 0
+    while n < frames && g.status == Status.Playing && !game.near(g, x, z, 0.5) {
+        wx, wz = game.path_toward(g, g.x, g.z, x, z, 0.3, true)
+        g.yaw = math.atan2(wx - g.x, -(wz - g.z))
+        c = game.controls()
+        c.forward = 1.0
+        game.step(g, FRAME, c)
+        note_events(s)
+        n = n + 1
+    }
+    return if game.near(g, x, z, 0.5) { "true" } else { "false" }, ""
+}
+
+// ---------------------------------------------------------------- dispatch
+
+clear_seen(s: *Session) {
+    for i in 0..EV_COUNT { s.seen[i] = 0 }
+}
+
+start(s: *Session, args: ptr) -> (string, string) {
+    count = world.mission_count(s.campaign)
+    n, ok = arg_int(args, 0, 1, count)
+    if !ok { return "null", "LW_START expects a mission from 1 to ${count}" }
+    d = Difficulty.Standard
+    if arg_count(args) > 1 {
+        which = arg_text(args, 1)
+        if which == "relaxed" { d = Difficulty.Relaxed }
+        else if which == "hard" { d = Difficulty.Hard }
+        else if which != "standard" { return "null", "LW_START difficulty is 'relaxed', 'standard' or 'hard'" }
+    }
+    s.g = game.begin_mission(s.campaign, n - 1, d, 0)
+    s.p = pilot.pilot_new()
+    clear_seen(s)
+    return json.encode(json.str(world.mission_at(s.campaign, n - 1).name))
+}
+
+frames_arg(name: string, args: ptr) -> (int, string) {
+    n, ok = arg_int(args, 0, 0, MAX_FRAMES)
+    if !ok { return 0, "${name} expects whole frames from 0 to ${MAX_FRAMES}" }
+    return n, ""
+}
+
+press(s: *Session, args: ptr) -> (string, string) {
+    which = arg_text(args, 0)
+    frames = 1
+    if arg_count(args) > 1 {
+        n, ok = arg_int(args, 1, 1, MAX_FRAMES)
+        if !ok { return "null", "LW_PRESS expects whole frames from 1 to ${MAX_FRAMES}" }
+        frames = n
+    }
+    c = game.controls()
+    // Fire, use, reload and jump are presses, the rest are held throughout.
+    if which == "fire" { c.fire = true }
+    else if which == "use" { c.interact = true }
+    else if which == "reload" { c.reload = true }
+    else if which == "jump" { c.jump = true }
+    else if which == "crouch" { c.crouch = true }
+    else if which == "sprint" { c.sprint = true; c.forward = 1.0 }
+    else if which == "aim" { c.aim = true }
+    else { return "null", "LW_PRESS knows fire, use, reload, jump, crouch, sprint and aim" }
+    panel = game.available_panel(s.g)
+    ran = hold(s, frames, c)
+    // A use answers with the panel it worked, so a script can tell a dead press.
+    if which == "use" { return json.encode(json.str(panel_name(panel))) }
+    return "${ran}", ""
+}
+
+autopilot(s: *Session, args: ptr) -> (string, string) {
+    frames, error = frames_arg("LW_AUTOPILOT", args)
+    if error != "" { return "null", error }
+    until = "frames"
+    if arg_count(args) > 1 {
+        until = arg_text(args, 1)
+        if until != "sector" && until != "end" { return "null", "LW_AUTOPILOT stops at 'sector' or 'end'" }
+    }
+    g = s.g
+    sector = g.sector_index
+    n = 0
+    while n < frames && g.status == Status.Playing {
+        if until == "sector" && g.sector_index != sector { break }
+        k, dt = pilot.drive(s.p, g)
+        game.step(g, dt, k)
+        note_events(s)
+        n = n + 1
+    }
+    return "${n}", ""
+}
+
+dispatch(s: *Session, name: string, args: ptr) -> (string, string) {
+    if name == "LW_MISSIONS" { return missions(s) }
+    if name == "LW_START" { return start(s, args) }
+    if s.g == null { return "null", "${name} needs a run: call LW_START first" }
+    g = s.g
+    if name == "LW_STATE" { return run_state(s) }
+    if name == "LW_MACHINES" { return machines(s) }
+    if name == "LW_LOG" { return terminal(s) }
+    if name == "LW_EVENTS" { return events(s) }
+    if name == "LW_SECTOR" {
+        count = game.sector_count(g)
+        n, ok = arg_int(args, 0, 1, count)
+        if !ok { return "null", "LW_SECTOR expects a sector from 1 to ${count}" }
+        s.g = game.skip_to_sector(g, n - 1)
+        s.p = pilot.pilot_new()
+        return json.encode(json.str(game.current_sector(s.g).label))
+    }
+    if name == "LW_WAIT" {
+        frames, error = frames_arg(name, args)
+        if error != "" { return "null", error }
+        return "${hold(s, frames, game.controls())}", ""
+    }
+    if name == "LW_MOVE" {
+        frames, error = frames_arg(name, args)
+        if error != "" { return "null", error }
+        forward, ok1 = arg_number(args, 1)
+        strafe, ok2 = arg_number(args, 2)
+        if !ok1 || !ok2 || forward < -1.0 || forward > 1.0 || strafe < -1.0 || strafe > 1.0 {
+            return "null", "LW_MOVE expects forward and strafe from -1 to 1"
+        }
+        c = game.controls()
+        c.forward = forward
+        c.strafe = strafe
+        return "${hold(s, frames, c)}", ""
+    }
+    if name == "LW_TURN" {
+        degrees, ok = arg_number(args, 0)
+        if !ok { return "null", "LW_TURN expects degrees" }
+        g.yaw = g.yaw + degrees * world.PI / 180.0
+        return json.encode(json.num(g.yaw * 180.0 / world.PI))
+    }
+    if name == "LW_FACE" {
+        x, ok1 = arg_number(args, 0)
+        z, ok2 = arg_number(args, 1)
+        if !ok1 || !ok2 { return "null", "LW_FACE expects an x and a z" }
+        g.yaw = math.atan2(x - g.x, -(z - g.z))
+        g.pitch = 0.0
+        return json.encode(json.num(g.yaw * 180.0 / world.PI))
+    }
+    if name == "LW_AIM" {
+        n, ok = arg_int(args, 0, 1, g.machines.len)
+        if !ok { return "null", "LW_AIM expects a machine from 1 to ${g.machines.len}" }
+        m = &g.machines[n - 1]
+        if m.health <= 0 { return "null", "LW_AIM: machine ${n} is already down" }
+        dyaw, dpitch = pilot.aim_at(g, m)
+        g.yaw = g.yaw + dyaw
+        g.pitch = g.pitch + dpitch
+        return json.encode(json.num(g.yaw * 180.0 / world.PI))
+    }
+    if name == "LW_PRESS" { return press(s, args) }
+    if name == "LW_WEAPON" {
+        n, ok = arg_int(args, 0, 1, 4)
+        if !ok { return "null", "LW_WEAPON expects 1 sidearm, 2 carbine, 3 scattergun or 4 harpoon" }
+        c = game.controls()
+        c.weapon = n - 1
+        _ = hold(s, 1, c)
+        return json.encode(json.str(string.to_lower(game.weapon_label(g.weapon))))
+    }
+    if name == "LW_AUTOPILOT" { return autopilot(s, args) }
+    if name == "LW_SIGHT" {
+        n, ok = arg_int(args, 0, 1, g.machines.len)
+        if !ok { return "null", "LW_SIGHT expects a machine from 1 to ${g.machines.len}" }
+        return if in_sight(g, &g.machines[n - 1]) { "true" } else { "false" }, ""
+    }
+    if name == "LW_PLACES" { return places(g) }
+    if name == "LW_GOTO" { return go_to(s, args) }
+    if name == "LW_RETRY" {
+        if g.status != Status.Lost { return "null", "LW_RETRY is for a lost run" }
+        s.g = game.retry_game(g)
+        s.p = pilot.pilot_new()
+        return json.encode(json.str(status_name(s.g.status)))
+    }
+    return "null", "${name} is not a Low Water function"
+}
+
+// ----------------------------------------------------------------- running
+
+reply_to_script(s: *Session, ctx: ptr) -> bool {
+    name = string.from_cstr(rexxae.rexxae_function(ctx))
+    args, parse_error = json.parse(string.from_cstr(rexxae.rexxae_arguments_json(ctx)))
+    if parse_error != "" { return rexxae.rexxae_reply_value(ctx, "null", parse_error) == 0 }
+    defer json.json_free(args)
+    value, error = dispatch(s, name, args)
+    return rexxae.rexxae_reply_value(ctx, value, error) == 0
+}
+
+run(s: *Session, source: string) -> int {
+    ctx = rexxae.rexxae_create(source)
+    if ctx == null { println("RexxAE could not create a script context"); return 1 }
+    defer rexxae.rexxae_destroy(ctx)
+    names = ["LW_MISSIONS", "LW_START", "LW_SECTOR", "LW_STATE", "LW_MACHINES", "LW_LOG",
+        "LW_EVENTS", "LW_WAIT", "LW_MOVE", "LW_TURN", "LW_FACE", "LW_AIM", "LW_PRESS",
+        "LW_WEAPON", "LW_AUTOPILOT", "LW_RETRY", "LW_SIGHT", "LW_PLACES", "LW_GOTO"]
+    least = [0, 1, 1, 0, 0, 0, 0, 1, 3, 1, 2, 1, 1, 1, 1, 0, 1, 0, 2]
+    most = [0, 2, 1, 0, 0, 0, 0, 1, 3, 1, 2, 1, 2, 1, 2, 0, 1, 0, 3]
+    for (i = 0; i < names.len; i++) {
+        if rexxae.rexxae_register_function(ctx, names[i], least[i], most[i]) != 0 {
+            println("RexxAE could not register ${names[i]}")
+            return 1
+        }
+    }
+    // A script that never ends (a loop on a lost run, say) is stopped, not left to spin.
+    for (slice = 0; slice < MAX_SLICES; slice++) {
+        status = rexxae.rexxae_step(ctx, 256)
+        if status == REXX_DONE { return rexxae.rexxae_exit_code(ctx) }
+        if status == REXX_SAY { println(string.from_cstr(rexxae.rexxae_text(ctx))); continue }
+        if status == REXX_RUNNABLE { continue }
+        if status == REXX_FUNCTION && reply_to_script(s, ctx) { continue }
+        if status == REXX_ERROR {
+            println("RexxAE line ${rexxae.rexxae_line(ctx)}: ${string.from_cstr(rexxae.rexxae_error(ctx))}")
+        } else if status == REXX_COMMAND {
+            println("RexxAE line ${rexxae.rexxae_line(ctx)}: ADDRESS commands are unavailable in Low Water")
+        } else {
+            println("RexxAE stopped at status ${status}")
+        }
+        return 1
+    }
+    println("The script ran past its budget of ${MAX_SLICES} slices; is it looping?")
+    return 1
+}
+
+execute() -> int {
+    script = os.args_get(1)
+    if script == "" || os.args_get(2) != "" {
+        println("Usage: low-water-script <script.rexx>")
+        return 2
+    }
+    source, read_error = fs.read(script)
+    if read_error != "" { println("${script}: ${read_error}"); return 1 }
+    s = Session { campaign: levels.low_water(), g: null, p: null, seen: make([]int, 0) }
+    for i in 0..EV_COUNT { s.seen.push(0) }
+    return run(&s, source)
+}
+
+main() { os.exit(execute()) }

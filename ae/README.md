@@ -46,6 +46,8 @@ every one of the 21 sectors offscreen the same way.
 | `tests/driver/spec_low_water.ae` | the game over AetherUIDriver |
 | `tools/sim.ae` | the headless autopilot route (`tools/sim.lisp`) |
 | `tools/gallery.ae` | every sector rendered offscreen to PNG (`--gallery`) |
+| `tools/script.ae` | the RexxAE scripting runner: Rexx drives the game through `LW_*` functions |
+| `examples/*.rexx` | scripts for it, each one also a check |
 
 ## From s-expressions to blocks
 
@@ -89,6 +91,8 @@ aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 ./run.sh check                     # the rules: 26 checks
 ./run.sh check_sound               # the sound: 3 checks
 ./run.sh sim                       # the autopilot through every mission, headless
+./run.sh script examples/autopilot-tour.rexx   # a Rexx script driving the game
+./tests/check_scripts.sh           # every example script, each a check
 ./tests/run_specs.sh               # AetherUIDriver: 11 specs against the running game
 ./build/low-water --smoke          # the autopilot plays all four missions in the window
 ./build.sh tools/gallery.ae gallery && ./build/gallery build/shots
@@ -104,6 +108,56 @@ it keeps.
 
 The score is read from `../assets/music` (`LOW_WATER_MUSIC` overrides).
 Progress is kept in `$XDG_DATA_HOME/low-water/progress.txt`.
+
+## Scripting with Rexx
+
+As in [Voxael](https://github.com/paul-hammant/voxael/tree/port/aether-voxel), a Rexx script can drive
+the game: `tools/script.ae` embeds [RexxAE](https://github.com/aether-lang-dev/RexxAE)
+(a sibling checkout, default `../../RexxAE` or `~/scm/RexxAE`; `REXXAE_ROOT`
+overrides) and plays one run headless, with no window or sound. Every `LW_*`
+function goes through the game's own rules, as the autopilot and the window
+do, so a script is a player, a test, or a question put to the levels.
+
+| | |
+|---|---|
+| `LW_MISSIONS()` | the campaign: `[{number, name, code, sectors}]` |
+| `LW_START(mission [, difficulty])` | a fresh run; `'relaxed'`, `'standard'` or `'hard'` |
+| `LW_SECTOR(n)` | skip to a sector, as the level select does |
+| `LW_STATE()` | the run: sector, status, health, position, heading, weapon, rounds, flood, water, panel in reach, machines left... |
+| `LW_MACHINES()` | `[{number, kind, x, z, health, mode, alive, distance}]` |
+| `LW_PLACES()` | where the sector's controls are: start, panel, exit, next breaker, valve, terminal, caches |
+| `LW_LOG()` | the crew log on the sector's terminal, when in reach |
+| `LW_EVENTS()` | `{name: count}` of game events (`Crit`, `MachineDeath`, `Surge`...) since last asked |
+| `LW_WAIT(frames)`, `LW_MOVE(frames, forward, strafe)` | step the game at 60 frames a second |
+| `LW_GOTO(x, z [, frames])` | walk there round the walls; true on arrival |
+| `LW_TURN(degrees)`, `LW_FACE(x, z)`, `LW_AIM(machine)`, `LW_SIGHT(machine)` | look about, and aim as the autopilot does |
+| `LW_PRESS(control [, frames])`, `LW_WEAPON(n)` | fire, use, reload, jump, crouch, sprint, aim; switch weapon |
+| `LW_AUTOPILOT(frames [, 'sector' \| 'end'])` | let the autopilot play on |
+| `LW_RETRY()` | after a loss, back to the checkpoint |
+
+```rexx
+CALL LW_START 1
+LET p = LW_PLACES()
+IF LW_GOTO(p.panel.x, p.panel.z) = false THEN EXIT 10
+IF LW_PRESS('use') <> 'gate' THEN EXIT 11
+```
+
+The examples: `service-lock.rexx` plays the opening sector by hand (opens
+the floodgate, takes the carbine, shoots both machines, leaves by the
+hatch); `autopilot-tour.rexx` lets the autopilot play the campaign and
+keeps each sector's time and health; `standing-still.rexx` asks how long a
+runner can stand still in each of the 21 sectors before the flood or the
+machines end it (Eel Cistern is the one where the machines win). The whole
+campaign runs in under half a second.
+
+Two things about RexxAE's Rexx to keep in mind: a property cannot be read
+off a call (`LW_STATE().health` is not the health; assign the state first),
+and a variable's value is substituted into a compound's tail, so a variable
+named like a property (`name`, `time`) changes what `mission.name` reads.
+A script that loops without end is stopped after some seconds.
+
+A live mode, a script driving the game in its window through a command
+directory as Voxael's `--live` does, is not done yet.
 
 ## Decisions about the original
 

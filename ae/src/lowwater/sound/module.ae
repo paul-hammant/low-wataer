@@ -1716,7 +1716,6 @@ queue_events(m: *Mixer, g: *Game) {
             BeamCut -> { which = Sfx.BeamCut as int }
             Victory -> { m.wanted = Cue.Victory }
             Defeat -> { m.wanted = Cue.Defeat }
-            _ -> {}
         }
         if which >= 0 { play(m, which as Sfx, ev.placed, ev.x, ev.z) }
     }

@@ -1,7 +1,7 @@
 # Low Water, in Aether
 
 A port of Low Water (the Common Lisp game in the parent directory, at commit
-`c14c4b0`, release 1.2.0) to [Aether](https://github.com/aether-lang-dev/aether):
+`d20268a`, release 1.2.2) to [Aether](https://github.com/aether-lang-dev/aether):
 [ae3d](https://github.com/aether-lang-dev/ae3d) draws the sectors, and
 [aether-ui](https://github.com/aether-lang-dev/aether-ui) gives the window, the
 screens and the HUD's words, so [AetherUIDriver](../../../scm/aether-ui/docs)
@@ -59,7 +59,7 @@ tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) d
 
 ## Build, run, test
 
-Needs the Aether toolchain (`ae`, 0.975 used), and checkouts of ae3d and
+Needs the Aether toolchain (`ae`, 0.983 used), and checkouts of ae3d and
 aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 `AETHER_UI_ROOT` override).
 
@@ -100,6 +100,13 @@ Progress is kept in `$XDG_DATA_HOME/low-water/progress.txt`.
   TITLE").
 
 ## What was run where
+
+Last run 2026-12-12, on release 1.2.2 with Aether 0.983.0, ae3d `b3c72ecf`
+and aether-ui `466fb5da`: on macOS the build, `check` (26), `check_sound` (3)
+and `sim` (won at frame 4912); on CachyOS all of those, the 11 specs and
+`--smoke` under a headless weston, and the gallery (22 sectors). The route
+ends on the same frame on both. Earlier runs, on the lines below, were on
+Aether 0.975.
 
 - **macOS 27** (Apple M6, OpenGL 4.1 over Metal): every command above passes.
 - **Linux, CachyOS** (GTK 4.24 on Wayland, Intel ADL-N, OpenGL 4.6 core):

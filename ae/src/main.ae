@@ -43,7 +43,7 @@ import lowwater.pilot
 import lowwater.view
 import lowwater.sound
 
-const VERSION = "1.2.0"
+const VERSION = "1.2.2"
 const WIDTH = 1280
 const HEIGHT = 720
 

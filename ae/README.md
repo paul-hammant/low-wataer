@@ -9,6 +9,26 @@ can drive and read a run the way a player sees it. The Lisp original is
 unchanged and is the reference. GPL-3.0-or-later, as the original; each file
 keeps Anthony Green's copyright.
 
+## Screenshots
+
+The title screen, and the first moments of three sectors, taken through
+AetherUIDriver's `/screenshot` while the game ran in its window (OpenGL on
+CachyOS, GTK 4.24 under a headless weston, 1280x720 less the driver's banner):
+
+<p align="center">
+  <img src="docs/screenshots/title.png" width="640" alt="The title screen: LOW WATER over the flooded service lock, the controls listed, version 1.2.2">
+</p>
+
+| | |
+|---|---|
+| ![Mission 1, sector 1, Service Lock: a hazard-striped lock gate, the sidearm in hand, water and integrity bars](docs/screenshots/service-lock.png) | ![Mission 3, sector 3, Pylon Walk: rain across the storm deck at night, the pylon gate ahead](docs/screenshots/pylon-walk.png) |
+| **Service Lock** (Intake Station): drain the intake | **Pylon Walk** (Storm Deck): rain, at night |
+| ![Mission 4, sector 5, Control Core: racks of blinking servers in violet light, a laser across the floor](docs/screenshots/control-core.png) | ![The gallery's render of the Valve Gallery, Tidal Locks: a raised platform under amber lamps](docs/screenshots/gallery-valve-gallery.png) |
+| **Control Core**: the core chamber | **Valve Gallery** (Tidal Locks), from `tools/gallery.ae` |
+
+`./build.sh tools/gallery.ae gallery && ./build/gallery build/shots` renders
+every one of the 21 sectors offscreen the same way.
+
 ## Layout
 
 | | |

@@ -38,7 +38,7 @@ main() {
     spec.describe(fw, "Low Water over AetherUIDriver") {
         spec.it("opens on the title screen with its version") callback {
             spec.assert_true(ok, "the title screen")
-            spec.assert_true(has("LOW WATER") && has("V1.2.0"), "the logo and the version")
+            spec.assert_true(has("LOW WATER") && has("V1.2.2"), "the logo and the version")
         }
 
         spec.it("the sector view fills the window under the banner") callback {

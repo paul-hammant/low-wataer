@@ -5,7 +5,9 @@
 #   ./build.sh                      -> build/low-water
 #   ./build.sh proto/proto.ae proto -> build/proto
 #
-# ae3d and aether-ui are sibling checkouts: AE3D_ROOT and AETHER_UI_ROOT
+# `import ui` brings aether-ui's native backend itself (its module.ae names the
+# sources, frameworks and pkg-config); the driver is linked with
+# -DAETHER_UI_WITH_DRIVER, which the specs need. ae3d and aether-ui are sibling checkouts: AE3D_ROOT and AETHER_UI_ROOT
 # override where they are (default ../../ae3d, a lab lane's sibling, else ~/scm/ae3d;
 # and ../aether-ui of it).
 set -euo pipefail
@@ -46,18 +48,15 @@ PIC="$(ae3d_native_pic_flag)"
 
 case "$(uname -s)" in
     Darwin)
-        UI_SOURCES="$UI_ROOT/backend/aether_ui_macos.m $UI_ROOT/backend/aether_ui_test_server.c $UI_ROOT/backend/aether_ui_system_extras.c"
-        UI_FLAGS="-fobjc-arc"
+        UI_FLAGS="-fobjc-arc -DAETHER_UI_WITH_DRIVER"
         PLATFORM_LIBS="-framework AppKit -framework Foundation -framework QuartzCore -framework CoreText -framework ImageIO -framework Cocoa -framework IOKit -framework CoreVideo -framework Metal -framework OpenGL"
         ;;
     Linux|FreeBSD)
-        UI_SOURCES="$UI_ROOT/backend/aether_ui_gtk4.c $UI_ROOT/backend/aether_ui_sni.c $UI_ROOT/backend/aether_ui_test_server.c $UI_ROOT/backend/aether_ui_system_extras.c"
-        UI_FLAGS="$(pkg-config --cflags gtk4) $(pkg-config --cflags epoxy 2>/dev/null) -Wno-deprecated-declarations"
+        UI_FLAGS="-DAETHER_UI_WITH_DRIVER $(pkg-config --cflags gtk4) $(pkg-config --cflags epoxy 2>/dev/null) -Wno-deprecated-declarations"
         PLATFORM_LIBS="$(pkg-config --libs gtk4) $(pkg-config --libs epoxy 2>/dev/null) -ldl -lm -lpthread"
         ;;
     MINGW*|MSYS*|CYGWIN*|Windows_NT)
-        UI_SOURCES="$UI_ROOT/backend/aether_ui_win32.c $UI_ROOT/backend/aether_ui_test_server.c $UI_ROOT/backend/aether_ui_system_extras.c"
-        UI_FLAGS=""
+        UI_FLAGS="-DAETHER_UI_WITH_DRIVER"
         PLATFORM_LIBS="-luser32 -lgdi32 -lgdiplus -lmsimg32 -lcomctl32 -lcomdlg32 -lshell32 -lole32 -loleaut32 -luuid -loleacc -ldwmapi -luxtheme -lopengl32 -lws2_32 -lbcrypt -lwinmm -lm"
         ;;
 esac
@@ -91,7 +90,7 @@ PROGRAM_OBJ_DIR="$HERE/build/obj/$NAME"
 mkdir -p "$PROGRAM_OBJ_DIR"
 PROGRAM_OBJECTS=""
 started=$SECONDS
-for src in "$GEN" $UI_SOURCES $AETHER_SOURCES; do
+for src in "$GEN" $AETHER_SOURCES; do
     base="$(basename "$src")"; obj="$PROGRAM_OBJ_DIR/${base%.*}.o"
     if [ "$src" != "$GEN" ] && [ -f "$obj" ] && [ "$obj" -nt "$src" ]; then
         PROGRAM_OBJECTS="$PROGRAM_OBJECTS $obj"; continue

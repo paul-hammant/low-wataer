@@ -81,7 +81,7 @@ tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) d
 
 ## Build, run, test
 
-Needs the Aether toolchain (`ae`, 0.984 used), and checkouts of ae3d and
+Needs the Aether toolchain (`ae`, 0.1010 used), and checkouts of ae3d and
 aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 `AETHER_UI_ROOT` override).
 
@@ -175,7 +175,15 @@ directory as Voxael's `--live` does, is not done yet.
 
 ## What was run where
 
-Last run 2026-12-12, on release 1.2.2 with Aether 0.984.0, ae3d `e1ce3497`
+Last run 2026-12-21, on release 1.2.2 with Aether 0.1010.0, ae3d `940dca81`
+(origin/main) and aether-ui `fa1223f9`: on macOS the build, `check` (26) and
+`sim` (won at frame 4912, the same frame as before). `check_sound`, the specs,
+`--smoke` and the gallery were not run (they play sound or open windows), nor
+was Linux. `build.sh` no longer lists aether-ui's backend sources: `import ui`
+brings them, and listing them linked the backend twice (710 duplicate symbols);
+it passes `-DAETHER_UI_WITH_DRIVER` for the specs' driver.
+
+Before that, run 2026-12-12, on release 1.2.2 with Aether 0.984.0, ae3d `e1ce3497`
 and aether-ui `466fb5da`: on macOS the build, `check` (26), `check_sound` (3)
 and `sim` (won at frame 4912); on CachyOS all of those, the 11 specs and
 `--smoke` under a headless weston, and the gallery (22 sectors). The route

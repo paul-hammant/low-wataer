@@ -81,7 +81,7 @@ tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) d
 
 ## Build, run, test
 
-Needs the Aether toolchain (`ae`, 0.1010 used), and checkouts of ae3d and
+Needs the Aether toolchain (`ae`, 0.1020 used), and checkouts of ae3d and
 aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 `AETHER_UI_ROOT` override).
 
@@ -175,7 +175,12 @@ directory as Voxael's `--live` does, is not done yet.
 
 ## What was run where
 
-Last run 2026-12-21, on release 1.2.2 with Aether 0.1010.0, ae3d `940dca81`
+Last run 2026-12-23, on release 1.2.2 with Aether 0.1020.0, ae3d `92750efa`
+and aether-ui `e0b8f325`: on macOS the build, `check` (26) and `sim` (won at
+frame 4912); tracking-only, no source change. `check_sound`, the specs,
+`--smoke`, the gallery and Linux were not run.
+
+Before that, run 2026-12-21, on release 1.2.2 with Aether 0.1010.0, ae3d `940dca81`
 (origin/main) and aether-ui `fa1223f9`: on macOS the build, `check` (26) and
 `sim` (won at frame 4912, the same frame as before). `check_sound`, the specs,
 `--smoke` and the gallery were not run (they play sound or open windows), nor

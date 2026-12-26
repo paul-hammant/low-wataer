@@ -84,6 +84,9 @@ tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) d
 Needs the Aether toolchain (`ae`, 0.1023 used), and checkouts of ae3d and
 aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 `AETHER_UI_ROOT` override).
+aether-ui draws with [ae2d](https://github.com/aether-lang-dev/ae2d), a
+submodule of it: run `git submodule update --init` in the aether-ui checkout.
+`build.sh` puts it on the module path.
 
 ```sh
 ./build.sh                         # build/low-water
@@ -175,7 +178,14 @@ directory as Voxael's `--live` does, is not done yet.
 
 ## What was run where
 
-Last run 2026-12-24, on release 1.2.2 with Aether 0.1023.0, ae3d `207fbdd7`
+Last run 2026-12-26, on release 1.2.2 with Aether 0.1023.0, ae3d `baeeb058`
+and aether-ui `c717d903` (ae2d now a submodule of it), on CachyOS only: the
+build, `check` (26), `check_sound` (3), `sim` (won at frame 4912), the three
+example scripts and `--smoke` pass; the specs have 10 passing and 2 failing
+(the walk to the floodgate: its prompt and the gate opening), the same two
+against aether-ui `a1830384`. The gallery, macOS and Windows were not run.
+
+Before that, run 2026-12-24, on release 1.2.2 with Aether 0.1023.0, ae3d `207fbdd7`
 and aether-ui `a1830384`: on macOS the build, `check` (26) and `sim` (won at
 frame 4912); tracking-only, no source change. `check_sound`, the specs,
 `--smoke`, the gallery and Linux were not run.

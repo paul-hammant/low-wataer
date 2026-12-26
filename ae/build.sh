@@ -79,8 +79,9 @@ ae3d_native_build "$CC" "$OBJ_DIR" "$CFLAGS" "$GLFW_LIBS"
 ae3d_runtime_build "$CC" "$AETHER_LIBS"
 
 # The game's own modules (lowwater.*) beside ae3d.* (src/), ui and vg.*
-# (aether-ui) and aephysics.*.
-export AETHER_LIB_DIR="$HERE/src:$ROOT/src:$UI_ROOT:$AEPHYSICS"
+# (aether-ui), ae2d.* (the submodule aether-ui's vg draws with:
+# git submodule update --init in aether-ui) and aephysics.*.
+export AETHER_LIB_DIR="$HERE/src:$ROOT/src:$UI_ROOT:$UI_ROOT/deps/ae2d:$AEPHYSICS"
 started=$SECONDS
 aetherc "$SOURCE" "$GEN"
 aetherc_seconds=$((SECONDS - started))

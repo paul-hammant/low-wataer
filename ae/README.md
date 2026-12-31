@@ -81,7 +81,7 @@ tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) d
 
 ## Build, run, test
 
-Needs the Aether toolchain (`ae`, 0.1023 used), and checkouts of ae3d and
+Needs the Aether toolchain (`ae`, 0.1053 used), and checkouts of ae3d and
 aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 `AETHER_UI_ROOT` override).
 aether-ui draws with [ae2d](https://github.com/aether-lang-dev/ae2d), a
@@ -178,7 +178,14 @@ directory as Voxael's `--live` does, is not done yet.
 
 ## What was run where
 
-Last run 2026-12-26, on release 1.2.2 with Aether 0.1023.0, ae3d `baeeb058`
+Last run 2026-12-31, on release 1.2.2 with Aether 0.1053.0, ae3d `01e96072`
+and aether-ui `56928c93`: on macOS the build, `check` (26), `check_sound` (3),
+`sim` (won at frame 4912) and the three example scripts pass. The specs,
+`--smoke`, the gallery and Linux were not run. `build.sh` now rebuilds a
+native object when a file beside its source is newer: aether-ui's
+`aether_ui_control.c` includes the driver, and a stale object failed the link.
+
+Before that, run 2026-12-26, on release 1.2.2 with Aether 0.1023.0, ae3d `baeeb058`
 and aether-ui `c717d903` (ae2d now a submodule of it), on CachyOS only: the
 build, `check` (26), `check_sound` (3), `sim` (won at frame 4912), the three
 example scripts and `--smoke` pass; the specs have 10 passing and 2 failing

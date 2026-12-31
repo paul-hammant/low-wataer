@@ -93,7 +93,10 @@ PROGRAM_OBJECTS=""
 started=$SECONDS
 for src in "$GEN" $AETHER_SOURCES; do
     base="$(basename "$src")"; obj="$PROGRAM_OBJ_DIR/${base%.*}.o"
-    if [ "$src" != "$GEN" ] && [ -f "$obj" ] && [ "$obj" -nt "$src" ]; then
+    # A source may #include another beside it (aether-ui's control.c takes in
+    # the driver), so anything newer next to it rebuilds it too.
+    if [ "$src" != "$GEN" ] && [ -f "$obj" ] && [ "$obj" -nt "$src" ] &&
+       [ -z "$(find "$(dirname "$src")" -maxdepth 1 -name '*.[chm]' -newer "$obj")" ]; then
         PROGRAM_OBJECTS="$PROGRAM_OBJECTS $obj"; continue
     fi
     "$CC" -c $CFLAGS $FP_FLAGS $VULKAN_CFLAGS $UI_FLAGS $AETHER_COMPILE_FLAGS $PROGRAM_INCLUDES "$src" -o "$obj"

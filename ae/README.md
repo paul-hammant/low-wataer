@@ -81,7 +81,7 @@ tone(t, 0.0, 0.22, 170.0 * p, 55.0 * p) { sweep(0.018) decay(0.05) level(0.85) d
 
 ## Build, run, test
 
-Needs the Aether toolchain (`ae`, 0.1055 used), and checkouts of ae3d and
+Needs the Aether toolchain (`ae`, 0.1060 used), and checkouts of ae3d and
 aether-ui (default `~/scm/ae3d`, `~/scm/aether-ui`; `AE3D_ROOT` and
 `AETHER_UI_ROOT` override).
 aether-ui draws with [ae2d](https://github.com/aether-lang-dev/ae2d), a
@@ -178,7 +178,14 @@ directory as Voxael's `--live` does, is not done yet.
 
 ## What was run where
 
-Last run 2027-01-01, on release 1.2.2 with Aether 0.1055.0, ae3d `87dcf59d`
+Last run 2027-01-02, on release 1.2.2 with Aether 0.1060.0, ae3d `fc5f1692`
+and aether-ui `c82fb61f`: on macOS and on CachyOS the build, `check` (26),
+`check_sound` (3), `sim` (won at frame 4912) and the three example scripts
+pass. On CachyOS under a headless weston `--smoke` passes, and the specs have
+10 passing and 2 failing (the walk to the floodgate: its prompt and the gate
+opening, as on 2026-12-26). The gallery and Windows were not run.
+
+Before that, run 2027-01-01, on release 1.2.2 with Aether 0.1055.0, ae3d `87dcf59d`
 and aether-ui `9b01f3e8`: on macOS the build, `check` (26), `check_sound` (3),
 `sim` (won at frame 4912) and the three example scripts pass. The specs,
 `--smoke`, the gallery and Linux were not run. This ae3d needs Aether 0.1055.0
